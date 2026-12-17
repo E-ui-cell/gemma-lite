@@ -559,6 +559,7 @@ function Invoke-GemmaSseStream {
             if ($null -ne $delta.reasoning_content) { $reasonDelta = [string]$delta.reasoning_content }
             if (-not $reasonDelta -and $null -ne $delta.reasoning) { $reasonDelta = [string]$delta.reasoning }
             if ($reasonDelta) {
+                # NVIDIA always renders thought tokens live (never gated by .verbose).
                 Show-GemmaThoughtTicker -Text $reasonDelta
                 [void]$reasonBuilder.Append($reasonDelta)
             }
@@ -1175,8 +1176,10 @@ function Invoke-GemmaAntigravityStream {
             elseif ($null -ne $part.PSObject.Properties['thought']) { $isThought = [bool]$part.thought }
             if ($isThought) {
                 # --- Reasoning / thinking tokens: live DarkGray render ---
+                # Gated by .verbose: Antigravity/Gemini thoughts only render live when
+                # verbose is ON (.verbose off hides them; NVIDIA is never gated).
                 if (-not [string]::IsNullOrWhiteSpace([string]$part.text)) {
-                    Show-GemmaThoughtTicker -Text ([string]$part.text)
+                    if ([bool]$script:VerboseOutput) { Show-GemmaThoughtTicker -Text ([string]$part.text) }
                     [void]$script:_agyReason.Append([string]$part.text)
                     $script:_agyPrintedReason = $true
                 }
@@ -1555,7 +1558,10 @@ function Invoke-GemmaPowerShellTool {
     param([string]$Command)
     if ([string]::IsNullOrWhiteSpace($Command)) { throw 'run_powershell requires a command.' }
     Write-Host "`n[PowerShell requested by model]:" -ForegroundColor DarkYellow
-    Write-Host $Command -ForegroundColor Gray
+    # .verbose off: fold tool output - print only the first command line,
+    # the rest stays silent (nothing reaches the terminal).
+    if ([bool]$script:VerboseOutput) { Write-Host $Command -ForegroundColor Gray }
+    else { $firstLine = ($Command -split "\r?\n")[0]; Write-Host $firstLine -ForegroundColor Gray }
     # Advanced A/W/D confirmation gate (Task 11): allow once / allow all for this
     # response / deny. Autopilot mode and read-only tools pass through automatically.
     if (-not (Test-GemmaToolApproval -ToolName 'run_powershell' -ToolArgs @{ command = $Command } -Detail 'PowerShell command execution on the local host')) {
