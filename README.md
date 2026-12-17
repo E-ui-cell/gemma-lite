@@ -16,7 +16,7 @@ Almost beta, alpha, or theta. Version nano, pico, nano-pico, yocto.
 ```
 - **Google Search Grounding:** Real-time web search integration (`.grounding on`, `.grounding off`, `.grounding status`) to ground model responses in live web data.
 - **Agentic (not actually done yet) Tool Calling:** Automatically executes local Windows PowerShell commands (`run_powershell`), web searches (`web_search`), and tool-memory management.
-- **Desktop Vision (`.shot`):** Captures desktop screenshots so models can inspect your UI and environment.
+- **Some support for models with Vision* (`.shot`/ or state llm to take screensot):** Captures desktop screenshots so models can inspect your UI and environment.
 - **Interactive Dot-Commands:** Full runtime control directly in the REPL:
   - `.model [provider:model]` — switch providers and models with Tab-completion.
   - `.shot` — screenshot / desktop vision capture.
