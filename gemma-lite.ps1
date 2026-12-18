@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [Alias('p')][string]$Prompt,
     [Alias('e')][string]$ExplainCommand,
@@ -3887,12 +3887,14 @@ while ($true) {
         # ==========================================================================
         $streamedResponse = $false
         $streamFallback = $false
-        if ([bool]$script:EnableStreaming -and ($usingNvidia -or $usingAntigravityOAuth)) {
+        if ([bool]$script:EnableStreaming) {
             try {
-                if ($usingAntigravityOAuth) {
+                if ($usingAntigravityOAuth -or (-not $usingNvidia)) {
                     # Antigravity streams a JSON array of GenerateContentResponse chunks
                     # from v1internal:streamGenerateContent; the streamer returns an
                     # already-Gemini-shaped response (thoughts rendered live, DarkGray).
+                    # The Gemini API key provider uses the same Gemini-shaped streamer
+                    # against generativelanguage.googleapis.com:streamGenerateContent?alt=sse.
                     $agyStreamUrl = $url -replace ':generateContent$', ':streamGenerateContent?alt=sse'
                     $streamCandidate = Invoke-GemmaAntigravityStream -Url $agyStreamUrl -Headers $requestHeaders -BodyBytes $utf8Bytes
                     $streamedAnswer = [string]$streamCandidate.answerText
@@ -3904,7 +3906,7 @@ while ($true) {
                     # Empty stream: treat as a failed stream and fall back to blocking.
                     throw "SSE stream produced no output."
                 }
-                if ($usingAntigravityOAuth) {
+                if ($usingAntigravityOAuth -or (-not $usingNvidia)) {
                     # Already Gemini-shaped (candidates / usageMetadata / groundingMetadata).
                     $response = $streamCandidate
                 } else {
@@ -3922,8 +3924,11 @@ while ($true) {
                         if ($usingNvidia) {
                             $nvidiaPayload.stream = $false
                             $jsonPayload = ($nvidiaPayload | ConvertTo-Json -Depth 30)
-                        } else {
+                        } elseif ($usingAntigravityOAuth) {
                             $jsonPayload = ($requestEnvelope | ConvertTo-Json -Depth 30)
+                        } else {
+                            # Gemini API key provider: rebuild the plain payload.
+                            $jsonPayload = ($payloadObj | ConvertTo-Json -Depth 20)
                         }
                         $utf8Bytes = [System.Text.Encoding]::UTF8.GetBytes($jsonPayload)
                     } catch {
