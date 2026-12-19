@@ -199,6 +199,12 @@ if (-not (Test-GemmaAnyCredentialPresent)) {
     Write-Host "No API key or Antigravity OAuth token found. Run .auth login or set NVIDIA_API_KEY / GEMINI_API." -ForegroundColor Yellow
 }
 
+# Fetch the model catalog once at startup so real context-window limits are known
+# before the first turn. Best-effort: failures fall back to defaults silently.
+if (Test-GemmaAnyCredentialPresent) {
+    try { [void]@(Get-GeminiModels) } catch {}
+}
+
 # ==============================================================================
 # MODEL DISCOVERY & SWITCHING
 # ==============================================================================
@@ -222,6 +228,7 @@ function Get-GeminiModels {
         $pageCount++
         if ($pageCount -ge 100) { throw "Google model list exceeded 100 pages; stopping to avoid an endless pagination loop." }
     } while (-not [string]::IsNullOrWhiteSpace($pageToken))
+    Update-GemmaModelContextCache -CatalogItems $allModels
     return $allModels.ToArray()
 }
 
@@ -992,6 +999,62 @@ function Get-AntigravityProject {
     return $project
 }
 
+# ==============================================================================
+# CONTEXT WINDOW / TOKEN BUDGET (auto-detected from the model catalog)
+# ==============================================================================
+# The real input context window is read from each provider's model catalog
+# (inputTokenLimit / input_token_limit / context_window / max_context_length).
+# Nothing is hardcoded: whatever the API reports is what gets used. Values are
+# cached per model as catalogs are fetched. Override at runtime with `.context <n>`.
+$script:GemmaModelContextWindows = @{}   # populated from API catalogs at runtime
+$script:GemmaDefaultContextWindow = 1048576  # conservative fallback if catalog reports none
+$script:ContextBudgetOverride = $null        # manual override via `.context <n>`
+
+function Update-GemmaModelContextCache {
+    param([object]$CatalogItems)
+    foreach ($item in @($CatalogItems)) {
+        if ($null -eq $item) { continue }
+        $id = ''
+        if ($item -is [string]) { $id = [string]$item }
+        else {
+            foreach ($field in @('name','catalogId','catalogID','modelId','modelID','id','slug','model')) {
+                if ($item.PSObject.Properties[$field] -and $item.$field) { $id = [string]$item.$field; break }
+            }
+        }
+        if (-not $id) { continue }
+        $id = $id -replace '^models/',''
+        $limit = 0
+        if ($item -isnot [string]) {
+            foreach ($field in @('inputTokenLimit','input_token_limit','inputTokenCount','contextWindow','context_window','maxContextLength','max_context_length','maxInputTokens')) {
+                if ($item.PSObject.Properties[$field] -and $item.$field) {
+                    $v = 0
+                    if ([long]::TryParse([string]$item.$field, [ref]$v) -and $v -gt 0) { $limit = $v; break }
+                }
+            }
+        }
+        if ($limit -gt 0) { $script:GemmaModelContextWindows[$id] = [int]$limit }
+    }
+}
+
+function Get-GemmaContextWindow {
+    param([string]$Model = $script:MODEL)
+    $model = [string]$Model
+    if ($script:GemmaModelContextWindows.ContainsKey($model)) { return [int]$script:GemmaModelContextWindows[$model] }
+    # Prefix match on family (e.g. 'gemini-3-flash-tiered' -> cached 'gemini-3-flash')
+    foreach ($key in $script:GemmaModelContextWindows.Keys) {
+        if ($model -like "$key*") { return [int]$script:GemmaModelContextWindows[$key] }
+    }
+    return [int]$script:GemmaDefaultContextWindow
+}
+
+function Get-GemmaContextBudget {
+    # Reserve headroom for tool output, thinking budget, and the response.
+    $window = Get-GemmaContextWindow
+    if ($null -ne $script:ContextBudgetOverride) { return [int]$script:ContextBudgetOverride }
+    $reserve = [Math]::Min(65536, [Math]::Max(16384, [int]($window * 0.10)))
+    return [Math]::Max(1024, $window - $reserve)
+}
+
 function Get-AntigravityModels {
     $token = Get-AntigravityAccessToken
     $project = Get-AntigravityProject
@@ -1022,6 +1085,16 @@ function Get-AntigravityModels {
                 foreach ($field in @('catalogId','catalogID','modelId','modelID','id','slug','model','name')) { if ($item.PSObject.Properties[$field] -and $item.$field) { $id = [string]$item.$field; break } }
                 foreach ($field in @('displayName','display_name','label','title')) { if ($item.PSObject.Properties[$field] -and $item.$field) { $display = [string]$item.$field; break } }
                 if (-not $display) { $display = $id }
+                foreach ($field in @('inputTokenLimit','input_token_limit','inputTokenCount','contextWindow','context_window','maxContextLength','max_context_length','maxInputTokens')) {
+                    if ($item.PSObject.Properties[$field] -and $item.$field) {
+                        $v = 0
+                        if ([long]::TryParse([string]$item.$field, [ref]$v) -and $v -gt 0) {
+                            $normId = ($id -replace '^models/','')
+                            if ($normId) { $script:GemmaModelContextWindows[$normId] = [int]$v }
+                            break
+                        }
+                    }
+                }
             }
             if ($id) { [void]$result.Add([pscustomobject]@{ name = ($id -replace '^models/',''); displayName = $display }) }
         }
@@ -1029,6 +1102,18 @@ function Get-AntigravityModels {
         foreach ($property in $items.PSObject.Properties) {
             $id = [string]$property.Name; $display = $id
             if ($property.Value -and $property.Value.PSObject.Properties['displayName']) { $display = [string]$property.Value.displayName }
+            if ($property.Value) {
+                foreach ($field in @('inputTokenLimit','input_token_limit','inputTokenCount','contextWindow','context_window','maxContextLength','max_context_length','maxInputTokens')) {
+                    if ($property.Value.PSObject.Properties[$field] -and $property.Value.$field) {
+                        $v = 0
+                        if ([long]::TryParse([string]$property.Value.$field, [ref]$v) -and $v -gt 0) {
+                            $normId = ($id -replace '^models/','')
+                            if ($normId) { $script:GemmaModelContextWindows[$normId] = [int]$v }
+                            break
+                        }
+                    }
+                }
+            }
             [void]$result.Add([pscustomobject]@{ name = ($id -replace '^models/',''); displayName = $display })
         }
     }
@@ -1580,9 +1665,20 @@ function Invoke-GemmaPermissionCommand {
 # ==============================================================================
 # 1-LINE THOUGHT TICKER
 # ==============================================================================
-$MIRA_ASCII_UI = ([Environment]::OSVersion.Version.Major -lt 10)
+$script:MIRA_ASCII_UI = $null
 function Get-GemmaUiGlyphs {
-    if ($MIRA_ASCII_UI) { return @{ Rule = '-'; Up = '^'; Down = 'v' } }
+    if ($null -eq $script:MIRA_ASCII_UI) {
+        $ascii = $false
+        try {
+            $enc = [Console]::OutputEncoding
+            foreach ($cp in @(0x2500, 0x2191, 0x2193)) {
+                $bytes = $enc.GetBytes([string][char]$cp)
+                if ($null -eq $bytes -or $bytes.Count -eq 0 -or $bytes[0] -eq 0x3F) { $ascii = $true; break }
+            }
+        } catch { $ascii = $true }
+        $script:MIRA_ASCII_UI = $ascii
+    }
+    if ($script:MIRA_ASCII_UI) { return @{ Rule = '-'; Up = '^'; Down = 'v' } }
     return @{ Rule = ([string][char]0x2500); Up = ([string][char]0x2191); Down = ([string][char]0x2193) }
 }
 
@@ -2014,6 +2110,33 @@ function Invoke-GemmaEffortCommand {
     }
     $script:Effort = $value
     Write-Host "[Reasoning effort set to: $script:Effort]" -ForegroundColor Green
+}
+
+function Invoke-GemmaContextCommand {
+    param([string]$Argument = '')
+    $value = $Argument.Trim().ToLowerInvariant()
+    if (-not $value) {
+        $window = Get-GemmaContextWindow
+        $budget = Get-GemmaContextBudget
+        $src = if ($null -ne $script:ContextBudgetOverride) { 'manual override' } else { 'auto (model-aware)' }
+        Write-Host "[Context window: $window tokens | compaction budget: $budget tokens | $src]" -ForegroundColor Cyan
+        Write-Host 'Usage: .context            show current budget' -ForegroundColor DarkGray
+        Write-Host '       .context <tokens>   set a manual compaction budget' -ForegroundColor DarkGray
+        Write-Host '       .context auto       clear override, use model-aware budget' -ForegroundColor DarkGray
+        return
+    }
+    if ($value -in @('auto','default','reset')) {
+        $script:ContextBudgetOverride = $null
+        Write-Host "[Context budget reset to model-aware: $(Get-GemmaContextBudget) tokens]" -ForegroundColor Green
+        return
+    }
+    $num = 0
+    if ([int]::TryParse($value, [ref]$num) -and $num -ge 1024) {
+        $script:ContextBudgetOverride = $num
+        Write-Host "[Context compaction budget set to: $num tokens]" -ForegroundColor Green
+    } else {
+        Write-Host 'Usage: .context <tokens >= 1024> | .context auto' -ForegroundColor Yellow
+    }
 }
 
 function Invoke-GemmaEditFileTool {
@@ -2640,7 +2763,7 @@ $script:MiraHistoryMax = $MIRA_MAX_HISTORY
 # ==============================================================================
 # STATIC BOTTOM TUI INPUT EDITOR (Win7 cmd.exe + PowerShell 5.1 Native Console)
 # ==============================================================================
-$script:GemCommands = @('.q','.new','.clear','.dir','.diff','.file','.text','.save','.exportsession','.loadsession','.shot','.model','.effort','.verbose','.sse','.auth','.grounding','.ask','.autopilot','.skills','.skill')
+$script:GemCommands = @('.q','.new','.clear','.dir','.diff','.file','.text','.save','.exportsession','.loadsession','.shot','.model','.effort','.context','.verbose','.sse','.auth','.grounding','.ask','.autopilot','.skills','.skill')
 
 function Get-GemCommands([string]$p) {
     @(
@@ -3477,7 +3600,7 @@ function Normalize-MiraReply {
 
 if (-not $script:OneShot) {
     try { Clear-Host } catch {}
-    Write-Host "Commands: '.q' | '.new' | '.dir' | '.save' | '.exportsession' | '.loadsession' | '.diff' | '.text' | '.file' | '.shot' | '.model [provider:id]' | '.effort' | '.verbose' | '.sse' | '.auth' | '.grounding' | '.ask' | '.autopilot' | '.skills' | '.skill <name>' | '!<cmd>'`n" -ForegroundColor DarkGray
+    Write-Host "Commands: '.q' | '.new' | '.dir' | '.save' | '.exportsession' | '.loadsession' | '.diff' | '.text' | '.file' | '.shot' | '.model [provider:id]' | '.effort' | '.context' | '.verbose' | '.sse' | '.auth' | '.grounding' | '.ask' | '.autopilot' | '.skills' | '.skill <name>' | '!<cmd>'`n" -ForegroundColor DarkGray
 }
 
 # ==============================================================================
@@ -3573,6 +3696,12 @@ while ($true) {
         continue
     }
 
+    if ($trimmedInput -ieq ".context" -or $trimmedInput.StartsWith(".context ", [StringComparison]::OrdinalIgnoreCase)) {
+        $contextArgument = if ($trimmedInput.Length -gt 8) { $trimmedInput.Substring(8).Trim() } else { '' }
+        Invoke-GemmaContextCommand -Argument $contextArgument
+        continue
+    }
+
     if ($trimmedInput -ieq '.ask') { Invoke-GemmaPermissionCommand -Mode ask; continue }
     if ($trimmedInput -ieq '.autopilot') { Invoke-GemmaPermissionCommand -Mode autopilot; continue }
 
@@ -3621,20 +3750,22 @@ while ($true) {
     # ==========================================================================
     # SESSION PERSISTENCE
     # ==========================================================================
-    if ($trimmedInput -ieq ".exportsession" -or $trimmedInput.StartsWith(".exportsession ", [StringComparison]::OrdinalIgnoreCase)) {
-        $sessionName = $trimmedInput.Substring(14).Trim()
+    if ($trimmedInput -ieq ".exportsession" -or $trimmedInput -match '^\.exportsession\s+') {
+        $sessionName = $trimmedInput.Substring(14).Trim().Trim('"').Trim("'")
         if (-not $sessionName) { $sessionName = Get-Date -Format 'yyMMddHHmm' }
-        $fileName = if ($sessionName.EndsWith(".json")) { $sessionName } else { "$sessionName.json" }
+        $sessionName = Expand-GemmaUserPath $sessionName
+        $fileName = if ($sessionName.EndsWith(".json", [StringComparison]::OrdinalIgnoreCase)) { $sessionName } else { "$sessionName.json" }
         $sessionData = @{
             SessionName = "Mira"
             Contents    = @($Contents.ToArray())
         }
-        $sessionData | ConvertTo-Json -Depth 10 | Set-Content -Path $fileName -Encoding UTF8
+        $json = $sessionData | ConvertTo-Json -Depth 10
+        [System.IO.File]::WriteAllText((Resolve-Path -LiteralPath .).Path + '\' + $fileName, $json, [System.Text.Encoding]::UTF8)
         Write-Host "`n[Session saved to $fileName]" -ForegroundColor Green
         continue
     }
 
-    if ($trimmedInput.StartsWith(".loadsession", [StringComparison]::OrdinalIgnoreCase)) {
+    if ($trimmedInput -ieq ".loadsession" -or $trimmedInput -match '^\.loadsession\s+') {
         $sessionName = $trimmedInput.Substring(12).Trim().Trim('"').Trim("'")
         if (-not $sessionName) {
             Write-Host "`n[Error: Specify a session file name]" -ForegroundColor Red
@@ -3917,11 +4048,12 @@ while ($true) {
                     }
                 }
                 $preEstimateTokens = [int]($preEstimateChars / 4.0)
-                if ($preEstimateTokens -gt $MIRA_CONTEXT_TOKEN_BUDGET) {
+                $contextBudget = Get-GemmaContextBudget
+                if ($preEstimateTokens -gt $contextBudget) {
                     $prunedPre = Invoke-GemmaContextCompaction -History $turnContents -KeepRecentTurns 6
-                    $trimmedPre = Invoke-GemmaHistoryTrim -History $turnContents -BudgetTokens $MIRA_CONTEXT_TOKEN_BUDGET -KeepRecentTurns 4
+                    $trimmedPre = Invoke-GemmaHistoryTrim -History $turnContents -BudgetTokens $contextBudget -KeepRecentTurns 4
                     if ($prunedPre -gt 0 -or $trimmedPre -gt 0) {
-                        Write-Host "[Context] Prompt estimate ~$preEstimateTokens tokens exceeds $MIRA_CONTEXT_TOKEN_BUDGET budget. Compacted $prunedPre tool result(s), trimmed $trimmedPre turn(s)." -ForegroundColor DarkCyan
+                        Write-Host "[Context] Prompt estimate ~$preEstimateTokens tokens exceeds $contextBudget budget. Compacted $prunedPre tool result(s), trimmed $trimmedPre turn(s)." -ForegroundColor DarkCyan
                     }
                     if ($trimmedPre -gt 0) {
                         Sync-GemmaAfterHistoryTrim -History $turnContents -DroppedCount $trimmedPre -CurrentTurnStart ([ref]$currentTurnStart)
@@ -4016,7 +4148,7 @@ while ($true) {
                             try { $hBody = [string]$streamErr.Exception.Data['HttpBody'] } catch {}
                             if ($hStatus -eq 400 -and $hBody -match '(?i)(token|context).{0,80}(exceed|limit|length|overflow)|too many tokens|too large|exceeds the maximum') {
                                 $pruned = Invoke-GemmaContextCompaction -History $turnContents -KeepRecentTurns 6
-                                $trimmed = Invoke-GemmaHistoryTrim -History $turnContents -BudgetTokens $MIRA_CONTEXT_TOKEN_BUDGET -KeepRecentTurns 4
+                                $trimmed = Invoke-GemmaHistoryTrim -History $turnContents -BudgetTokens (Get-GemmaContextBudget) -KeepRecentTurns 4
                                 if ($pruned -gt 0 -or $trimmed -gt 0) {
                                     Write-Host "[Context] Stream rejected (token limit). Compacted $pruned tool result(s), trimmed $trimmed turn(s); retrying." -ForegroundColor DarkCyan
                                     if ($trimmed -gt 0) {
@@ -4177,7 +4309,7 @@ while ($true) {
                                 }
                                 if ($failureStatus -eq 400 -and $failureBody -match '(?i)(token|context).{0,80}(exceed|limit|length|overflow)|too many tokens|too large|exceeds the maximum') {
                                     $pruned = Invoke-GemmaContextCompaction -History $turnContents -KeepRecentTurns 6
-                                    $trimmed = Invoke-GemmaHistoryTrim -History $turnContents -BudgetTokens $MIRA_CONTEXT_TOKEN_BUDGET -KeepRecentTurns 4
+                                    $trimmed = Invoke-GemmaHistoryTrim -History $turnContents -BudgetTokens (Get-GemmaContextBudget) -KeepRecentTurns 4
                                     if ($pruned -gt 0 -or $trimmed -gt 0) {
                                         Write-Host "[Context] API rejected request (token limit). Compacted $pruned tool result(s), trimmed $trimmed turn(s); retrying." -ForegroundColor DarkCyan
                                         if ($trimmed -gt 0) {
