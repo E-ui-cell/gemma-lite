@@ -266,7 +266,7 @@ function Resolve-GemmaModelShorthand {
     if ($ids.Count -eq 0) { return $null }
     $exact = @($ids | Where-Object { $_ -ieq $q })
     if ($exact.Count -ge 1) { return $exact[0] }
-    $matchesList = @($ids | Where-Object { $_ -like "*$q*" -or $q -like "*$_*" })
+    $matchesList = @($ids | Where-Object { $_ -like "*$q*" })
     if ($matchesList.Count -eq 1) { return $matchesList[0] }
     if ($matchesList.Count -gt 1) {
         Write-Host "[Shorthand '$q' is ambiguous. Candidates:]" -ForegroundColor Yellow
@@ -948,7 +948,7 @@ function Get-AntigravityAccessToken {
     if ($refreshed.refresh_token) { $token.refresh_token = [string]$refreshed.refresh_token }
     if ($refreshed.token_type) { $token.token_type = [string]$refreshed.token_type }
     $token.expiry = [DateTimeOffset]::UtcNow.AddSeconds([int]$refreshed.expires_in).ToString('o')
-    Save-AntigravityToken -TokenData @{ auth_method = 'consumer'; token = $token }
+    Save-AntigravityToken -TokenData @{ auth_method = 'consumer'; token = $token; email = $data.email }
     return [string]$token.access_token
 }
 
@@ -959,6 +959,7 @@ function Invoke-AntigravityLogout {
     $script:AntigravityProject = $null
 }
 
+$script:HasSkipHeaderValidation = (Get-Command Invoke-RestMethod).Parameters.ContainsKey('SkipHeaderValidation')
 function Get-AntigravityHeaders {
     param([string]$AccessToken)
     return @{
@@ -973,16 +974,17 @@ function Invoke-AntigravityPost {
     param([string]$Method, [hashtable]$Body, [string]$AccessToken)
     $url = 'https://daily-cloudcode-pa.googleapis.com/v1internal:' + $Method
     $headers = Get-AntigravityHeaders -AccessToken $AccessToken
+    $jsonBody = ($Body | ConvertTo-Json -Depth 30)
     $requestParameters = @{
         Uri = $url
         Method = 'Post'
         Headers = $headers
-        ContentType = 'application/json'
-        Body = ($Body | ConvertTo-Json -Depth 30)
+        ContentType = 'application/json; charset=utf-8'
+        Body = [System.Text.Encoding]::UTF8.GetBytes($jsonBody)
         ErrorAction = 'Stop'
+        TimeoutSec = 30
     }
-    $irmCommand = Get-Command Invoke-RestMethod
-    if ($irmCommand.Parameters.ContainsKey('SkipHeaderValidation')) {
+    if ($script:HasSkipHeaderValidation) {
         $requestParameters.SkipHeaderValidation = $true
     }
     return Invoke-RestMethod @requestParameters
@@ -1405,8 +1407,8 @@ function Invoke-GemmaGeminiStream {
 
             for ($ci = 0; $ci -lt $line.Length; $ci++) {
                 $ch = $line[$ci]
-                if ($ch -eq '[' -or $ch -eq ']') { continue }
                 if ($depth -eq 0) {
+                    if ($ch -eq '[' -or $ch -eq ']' -or $ch -eq ',') { continue }
                     if ([int]$ch -eq 0x7B) {
                         $depth = 1
                         $inString = $false
@@ -1780,7 +1782,7 @@ function Invoke-GemmaPowerShellTool {
         $script:InApprovedPowerShellTool = $true
         $ProgressPreference = 'SilentlyContinue'
         $InformationPreference = 'SilentlyContinue'
-        $output = Invoke-Expression $Command *>&1 | Out-String -Width $MIRA_POWERSHELL_OUTPUT_WIDTH
+        $output = & ([scriptblock]::Create($Command)) *>&1 | Out-String -Width $MIRA_POWERSHELL_OUTPUT_WIDTH
         $offloaded = Save-GemmaToolOutput -Name 'run_powershell' -Output $output
         if ($offloaded) {
             $output = $offloaded
@@ -2200,6 +2202,7 @@ function Invoke-GemmaEditFileTool {
 
 function Invoke-GemmaScreenshotTool {
     param([int]$Width = 0, [int]$Height = 0, [int]$X = 0, [int]$Y = 0)
+    $bmp = $null; $gfx = $null; $ms = $null
     try {
         if ($script:GemmaTickerActive) { Show-GemmaThoughtTicker -Finalize -NewLine }
         Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
@@ -2210,18 +2213,19 @@ function Invoke-GemmaScreenshotTool {
         $bmp = New-Object System.Drawing.Bitmap($capW, $capH)
         $gfx = [System.Drawing.Graphics]::FromImage($bmp)
         $gfx.CopyFromScreen($capX, $capY, 0, 0, $bmp.Size)
-        $gfx.Dispose()
         $outW = $bmp.Width; $outH = $bmp.Height
         $ms = New-Object System.IO.MemoryStream
         $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
-        $bmp.Dispose()
         $bytes = $ms.ToArray()
-        $ms.Dispose()
         $base64 = [Convert]::ToBase64String($bytes)
         Write-Host "`n[Screen capture: ${outW}x${outH} ($($bytes.Length) bytes), inline only]" -ForegroundColor DarkYellow
-        return @{ image = @{ mime_type = 'image/png'; data = $base64 }; bytes = $bytes.Length; width = $outW; height = $outH }
+        return @{ image = @{ mime_type = 'image/png'; data = $base64 }; bytes = $bytes.Length; width = $outW; height = $outH; captured = $true }
     } catch {
         return @{ error = "Screen capture failed: $($_.Exception.Message)" }
+    } finally {
+        if ($null -ne $ms) { $ms.Dispose() }
+        if ($null -ne $gfx) { $gfx.Dispose() }
+        if ($null -ne $bmp) { $bmp.Dispose() }
     }
 }
 
@@ -2270,7 +2274,7 @@ function ConvertTo-GemmaRequestContents {
             $kept += [int]$imageParts[$i].size
             if ($kept -le $trigger -and ($i + 1 - $cut) -le $maxCount) { continue }
             while ($kept -gt $target -or ($i + 1 - $cut) -gt $maxCount) {
-                if ($cut -gt $i) { break }
+                if ($cut -ge $i) { break }
                 $kept -= [int]$imageParts[$cut].size
                 $cut++
             }
@@ -2409,25 +2413,38 @@ function Build-GeminiPayload {
 
     if ($script:MODEL -match '(?i)gemini[-.]?3') {
         if ($null -eq $genClone) { $genClone = @{} }
+        $isPro = ($script:MODEL -match '(?i)pro')
         $level = switch ($script:Effort) {
-            'max' { 'HIGH' }
-            'xhigh' { 'HIGH' }
-            'off' { 'NONE' }
-            default { $script:Effort.ToUpperInvariant() }
+            'off'     { if ($isPro) { 'LOW' } else { 'MINIMAL' } }
+            'minimal' { 'MINIMAL' }
+            'low'     { if ($isPro) { 'LOW' } else { 'MINIMAL' } }
+            'medium'  { 'MEDIUM' }
+            'high'    { 'HIGH' }
+            'xhigh'   { 'HIGH' }
+            'max'     { 'HIGH' }
+            default   { 'MEDIUM' }
         }
-        $genClone.thinkingConfig = @{ thinkingLevel = $level; includeThoughts = $true }
+        $genClone.thinkingConfig = @{ thinkingLevel = $level; includeThoughts = ($script:Effort -ne 'off') }
+        if ($script:MODEL -match '(?i)flash-lite' -or $script:MODEL -match '(?i)flash') {
+            if ($null -ne $genClone) {
+                [void]$genClone.Remove('presencePenalty')
+                [void]$genClone.Remove('frequencyPenalty')
+            }
+        }
     } elseif ($script:MODEL -match '(?i)gemini[-.]?2\.5') {
         if ($null -eq $genClone) { $genClone = @{} }
         $offBudget = if ($script:MODEL -match '(?i)pro') { 128 } else { 0 }
         $thinkingBudget = switch ($script:Effort) {
-            'off' { $offBudget }
-            'low' { 1024 }
-            'medium' { 8192 }
-            'high' { 24576 }
-            'xhigh' { 24576 }
-            'max' { 24576 }
+            'off'     { $offBudget }
+            'minimal' { 512 }
+            'low'     { 1024 }
+            'medium'  { 8192 }
+            'high'    { 24576 }
+            'xhigh'   { 24576 }
+            'max'     { 24576 }
+            default   { 8192 }
         }
-        $genClone.thinkingConfig = @{ thinkingBudget = $thinkingBudget; includeThoughts = $true }
+        $genClone.thinkingConfig = @{ thinkingBudget = $thinkingBudget; includeThoughts = ($script:Effort -ne 'off') }
     }
     if ($null -ne $genClone -and $genClone.Count -gt 0) { $payload.generationConfig = $genClone }
 
@@ -2763,7 +2780,7 @@ $script:MiraHistoryMax = $MIRA_MAX_HISTORY
 # ==============================================================================
 # STATIC BOTTOM TUI INPUT EDITOR (Win7 cmd.exe + PowerShell 5.1 Native Console)
 # ==============================================================================
-$script:GemCommands = @('.q','.new','.clear','.dir','.diff','.file','.text','.save','.exportsession','.loadsession','.shot','.model','.effort','.context','.verbose','.sse','.auth','.grounding','.ask','.autopilot','.skills','.skill')
+$script:GemCommands = @('/q','/quit','/exit','/new','/clear','/dir','/cd','/diff','/file','/text','/save','/exportsession','/loadsession','/shot','/model','/effort','/context','/verbose','/sse','/auth','/grounding','/ask','/autopilot','/skills','/skill','/help','/status')
 
 function Get-GemCommands([string]$p) {
     @(
@@ -3405,9 +3422,9 @@ function Read-GemLineConsole {
                     continue
                 }
 
-                if ($b -match '^\.model\s+(\S*)$') {
+                if ($b -match '^/model\s+(\S*)$') {
                     $m = @(Get-GemmaModelCompletions $matches[1])
-                    if ($m.Count -eq 1) { $b = '.model ' + $m[0]; $c = $b.Length }
+                    if ($m.Count -eq 1) { $b = '/model ' + $m[0]; $c = $b.Length }
                     elseif ($m.Count -gt 1) { $edState.hintLines = Format-GemmaHintRows -Items $m -Width $usable }
                     elseif ($matches[1] -match ':') {
                         $edState.hintLines = @("[No cached models for '$($matches[1])' yet - run .model once to cache]")
@@ -3416,9 +3433,9 @@ function Read-GemLineConsole {
                     continue
                 }
 
-                if ($b -match '^\.skill\s+(\S*)$') {
+                if ($b -match '^/skill\s+(\S*)$') {
                     $m = @(Get-GemmaSkillCompletions $matches[1])
-                    if ($m.Count -eq 1) { $b = '.skill ' + $m[0]; $c = $b.Length }
+                    if ($m.Count -eq 1) { $b = '/skill ' + $m[0]; $c = $b.Length }
                     elseif ($m.Count -gt 1) { $edState.hintLines = Format-GemmaHintRows -Items $m -Width $usable }
                     else { [Console]::Beep(700, 60) }
                     RedrawEditor $b $c
@@ -3426,10 +3443,10 @@ function Read-GemLineConsole {
                 }
 
                 if ($b -match '^\.(?:grounding|auth|effort|verbose|sse)\s+(\S*)$') {
-                    $options = if ($b.StartsWith('.grounding', [StringComparison]::OrdinalIgnoreCase)) { @('on','off','status') }
-                               elseif ($b.StartsWith('.effort', [StringComparison]::OrdinalIgnoreCase)) { @('off','low','medium','high','xhigh','max') }
-                               elseif ($b.StartsWith('.verbose', [StringComparison]::OrdinalIgnoreCase)) { @('on','off') }
-                               elseif ($b.StartsWith('.sse', [StringComparison]::OrdinalIgnoreCase)) { @('on','off','status') }
+                    $options = if ($b.StartsWith('/grounding', [StringComparison]::OrdinalIgnoreCase)) { @('on','off','status') }
+                               elseif ($b.StartsWith('/effort', [StringComparison]::OrdinalIgnoreCase)) { @('off','low','medium','high','xhigh','max') }
+                               elseif ($b.StartsWith('/verbose', [StringComparison]::OrdinalIgnoreCase)) { @('on','off') }
+                               elseif ($b.StartsWith('/sse', [StringComparison]::OrdinalIgnoreCase)) { @('on','off','status') }
                                else { @('login','status','logout') }
                     $head = ($b -split '\s+', 2)[0] + ' '
                     $m = @($options | Where-Object { $_.StartsWith($matches[1], [StringComparison]::OrdinalIgnoreCase) })
@@ -3600,7 +3617,7 @@ function Normalize-MiraReply {
 
 if (-not $script:OneShot) {
     try { Clear-Host } catch {}
-    Write-Host "Commands: '.q' | '.new' | '.dir' | '.save' | '.exportsession' | '.loadsession' | '.diff' | '.text' | '.file' | '.shot' | '.model [provider:id]' | '.effort' | '.context' | '.verbose' | '.sse' | '.auth' | '.grounding' | '.ask' | '.autopilot' | '.skills' | '.skill <name>' | '!<cmd>'`n" -ForegroundColor DarkGray
+    Write-Host "Commands: '/q' | '/new' | '/dir' | '/save' | '/exportsession' | '/loadsession' | '/diff' | '/text' | '/file' | '/shot' | '.model [provider:id]' | '/effort' | '/context' | '/verbose' | '/sse' | '/auth' | '/grounding' | '/ask' | '/autopilot' | '/skills' | '.skill <name>' | '!<cmd>'`n" -ForegroundColor DarkGray
 }
 
 # ==============================================================================
@@ -3634,8 +3651,8 @@ while ($true) {
         continue
     }
 
-    if ($trimmedInput -ieq '.dir' -or $trimmedInput -match '^\.dir\s+(.+)$') {
-        if ($trimmedInput -ieq '.dir') {
+    if ($trimmedInput -ieq '/dir' -or $trimmedInput -match '^/dir\s+(.+)$') {
+        if ($trimmedInput -ieq '/dir') {
             Write-Host (Get-Location).Path -ForegroundColor Cyan
             continue
         }
@@ -3660,27 +3677,27 @@ while ($true) {
         continue
     }
 
-    if ($trimmedInput -ieq '.skills') {
+    if ($trimmedInput -ieq '/skills') {
         $skillList = Get-GemmaSkill -Name 'list'
         Write-Host ("Available skills: " + (@($skillList.skills) -join ', ')) -ForegroundColor Cyan
         Write-Host ("User skill folder: " + $skillList.user_skill_directory) -ForegroundColor DarkGray
         Write-Host "Create your own skill as a .md file in that folder." -ForegroundColor DarkGray
         continue
     }
-    if ($trimmedInput -match '^\.skill\s+([a-zA-Z0-9_-]+)$') {
+    if ($trimmedInput -match '^/skill\s+([a-zA-Z0-9_-]+)$') {
         $loadedSkill = Get-GemmaSkill -Name $matches[1]
         if ($loadedSkill.instructions) { Write-Host $loadedSkill.instructions -ForegroundColor Gray }
         else { Write-Host ([string]$loadedSkill.error) -ForegroundColor Yellow }
         continue
     }
 
-    if ($trimmedInput -ieq ".auth" -or $trimmedInput.StartsWith(".auth ", [StringComparison]::OrdinalIgnoreCase)) {
+    if ($trimmedInput -ieq "/auth" -or $trimmedInput.StartsWith("/auth ", [StringComparison]::OrdinalIgnoreCase)) {
         $authArgument = if ($trimmedInput.Length -gt 5) { $trimmedInput.Substring(5).Trim() } else { '' }
         Invoke-GemmaAuthCommand -Argument $authArgument
         continue
     }
 
-    if ($trimmedInput -ieq ".verbose" -or $trimmedInput.StartsWith(".verbose ", [StringComparison]::OrdinalIgnoreCase)) {
+    if ($trimmedInput -ieq "/verbose" -or $trimmedInput.StartsWith("/verbose ", [StringComparison]::OrdinalIgnoreCase)) {
         $verboseArgument = if ($trimmedInput.Length -gt 8) { $trimmedInput.Substring(8).Trim().ToLowerInvariant() } else { '' }
         if (-not $verboseArgument) { $script:VerboseOutput = -not $script:VerboseOutput }
         elseif ($verboseArgument -in @('on','true','1','yes')) { $script:VerboseOutput = $true }
@@ -3690,22 +3707,22 @@ while ($true) {
         continue
     }
 
-    if ($trimmedInput -ieq ".effort" -or $trimmedInput.StartsWith(".effort ", [StringComparison]::OrdinalIgnoreCase)) {
+    if ($trimmedInput -ieq "/effort" -or $trimmedInput.StartsWith("/effort ", [StringComparison]::OrdinalIgnoreCase)) {
         $effortArgument = if ($trimmedInput.Length -gt 7) { $trimmedInput.Substring(7).Trim() } else { '' }
         Invoke-GemmaEffortCommand -Argument $effortArgument
         continue
     }
 
-    if ($trimmedInput -ieq ".context" -or $trimmedInput.StartsWith(".context ", [StringComparison]::OrdinalIgnoreCase)) {
+    if ($trimmedInput -ieq "/context" -or $trimmedInput.StartsWith("/context ", [StringComparison]::OrdinalIgnoreCase)) {
         $contextArgument = if ($trimmedInput.Length -gt 8) { $trimmedInput.Substring(8).Trim() } else { '' }
         Invoke-GemmaContextCommand -Argument $contextArgument
         continue
     }
 
-    if ($trimmedInput -ieq '.ask') { Invoke-GemmaPermissionCommand -Mode ask; continue }
-    if ($trimmedInput -ieq '.autopilot') { Invoke-GemmaPermissionCommand -Mode autopilot; continue }
+    if ($trimmedInput -ieq '/ask') { Invoke-GemmaPermissionCommand -Mode ask; continue }
+    if ($trimmedInput -ieq '/autopilot') { Invoke-GemmaPermissionCommand -Mode autopilot; continue }
 
-    if ($trimmedInput -match '^\.sse(?:\s+(.*))?$') {
+    if ($trimmedInput -match '^/sse(?:\s+(.*))?$') {
         $sseArgument = if ($matches[1]) { $matches[1].Trim().ToLowerInvariant() } else { '' }
         if (-not $sseArgument -or $sseArgument -eq 'status') {
             Write-Host "[Streaming (SSE) status: $(if ($script:EnableStreaming) { 'ON' } else { 'OFF (Blocking/Fallback)' })]" -ForegroundColor Cyan
@@ -3721,19 +3738,19 @@ while ($true) {
         continue
     }
 
-    if ($trimmedInput -ieq ".grounding" -or $trimmedInput.StartsWith(".grounding ", [StringComparison]::OrdinalIgnoreCase)) {
+    if ($trimmedInput -ieq "/grounding" -or $trimmedInput.StartsWith("/grounding ", [StringComparison]::OrdinalIgnoreCase)) {
         $searchArgument = if ($trimmedInput.Length -gt 10) { $trimmedInput.Substring(10).Trim() } else { '' }
         Invoke-GemmaSearchCommand -Argument $searchArgument
         continue
     }
 
-    if ($trimmedInput -ieq ".model" -or $trimmedInput.StartsWith(".model ", [StringComparison]::OrdinalIgnoreCase)) {
+    if ($trimmedInput -ieq "/model" -or $trimmedInput.StartsWith("/model ", [StringComparison]::OrdinalIgnoreCase)) {
         $requestedModel = if ($trimmedInput.Length -gt 6) { $trimmedInput.Substring(6).Trim() } else { '' }
         Invoke-GeminiModelSwitcher -RequestedModel $requestedModel
         continue
     }
 
-    if ($trimmedInput -ieq "save" -or $trimmedInput -ieq ".save") {
+    if ($trimmedInput -ieq "save" -or $trimmedInput -ieq "/save") {
         if ($Contents.Count -gt 0) {
             $lastModelTurn = $Contents | Where-Object { $_.role -eq "model" } | Select-Object -Last 1
             if ($lastModelTurn) {
@@ -3750,7 +3767,7 @@ while ($true) {
     # ==========================================================================
     # SESSION PERSISTENCE
     # ==========================================================================
-    if ($trimmedInput -ieq ".exportsession" -or $trimmedInput -match '^\.exportsession\s+') {
+    if ($trimmedInput -ieq "/exportsession" -or $trimmedInput -match '^/exportsession\s+') {
         $sessionName = $trimmedInput.Substring(14).Trim().Trim('"').Trim("'")
         if (-not $sessionName) { $sessionName = Get-Date -Format 'yyMMddHHmm' }
         $sessionName = Expand-GemmaUserPath $sessionName
@@ -3765,7 +3782,7 @@ while ($true) {
         continue
     }
 
-    if ($trimmedInput -ieq ".loadsession" -or $trimmedInput -match '^\.loadsession\s+') {
+    if ($trimmedInput -ieq "/loadsession" -or $trimmedInput -match '^/loadsession\s+') {
         $sessionName = $trimmedInput.Substring(12).Trim().Trim('"').Trim("'")
         if (-not $sessionName) {
             Write-Host "`n[Error: Specify a session file name]" -ForegroundColor Red
@@ -3885,7 +3902,7 @@ while ($true) {
     # ==========================================================================
     # FILE DIFF (.diff)
     # ==========================================================================
-    elseif ($trimmedInput -ieq ".diff" -or $trimmedInput.StartsWith(".diff ", [StringComparison]::OrdinalIgnoreCase)) {
+    elseif ($trimmedInput -ieq ".diff" -or $trimmedInput.StartsWith("/diff ", [StringComparison]::OrdinalIgnoreCase)) {
         $remainder = $trimmedInput.Substring(5).Trim()
         $argMatches = [regex]::Matches($remainder, '(?:"([^"]+)"|''([^'']+)''|(\S+))')
         if ($argMatches.Count -lt 2) {
@@ -3928,7 +3945,7 @@ while ($true) {
     # ==========================================================================
     # SCREENSHOT FROM CLIPBOARD (.shot)
     # ==========================================================================
-    elseif ($trimmedInput -ieq ".shot" -or $trimmedInput.StartsWith(".shot ", [StringComparison]::OrdinalIgnoreCase)) {
+    elseif ($trimmedInput -ieq ".shot" -or $trimmedInput.StartsWith("/shot ", [StringComparison]::OrdinalIgnoreCase)) {
         Add-Type -AssemblyName System.Windows.Forms
         $clipImage = [System.Windows.Forms.Clipboard]::GetImage()
         if ($null -eq $clipImage) {
@@ -4483,6 +4500,8 @@ while ($true) {
 
                         if ($null -eq $toolResult) {
                             $toolResponseValue = @{}
+                        } elseif ($toolName -eq 'screenshot' -and $null -ne $toolResult.image) {
+                            $toolResponseValue = @{ bytes = $toolResult.bytes; width = $toolResult.width; height = $toolResult.height; captured = $true }
                         } elseif ($toolResult -is [System.Collections.IDictionary] -or $toolResult -is [pscustomobject]) {
                             $toolResponseValue = $toolResult
                         } else {
