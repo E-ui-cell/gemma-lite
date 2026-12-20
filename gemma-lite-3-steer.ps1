@@ -266,7 +266,7 @@ function Test-GemmaAnyCredentialPresent {
     $agyToken = Get-AntigravityTokenPath
     if (Test-Path -LiteralPath $agyToken) { return $true }
     foreach ($v in [Environment]::GetEnvironmentVariables().GetEnumerator()) {
-        if (($v.Key -match '^(?i)(NVIDIA|NIM|NGC)_API') -and ($v.Key -notmatch '(?i)_(URL|BASE|ENDPOINT|HOST|PORT|MODEL|TIMEOUT|PROXY|VERSION)$') -and -not [string]::IsNullOrWhiteSpace([string]$v.Value)) {
+        if (($v.Key -match '^(?i)NVIDIA_API') -and ($v.Key -notmatch '(?i)_(URL|BASE|ENDPOINT|HOST|PORT|MODEL|TIMEOUT|PROXY|VERSION)$') -and -not [string]::IsNullOrWhiteSpace([string]$v.Value)) {
             return $true
         }
     }
@@ -482,7 +482,7 @@ function Select-GemmaModelInteractive {
         if ($avail) { [void]$providers.Add($p) }
     }
     if ($providers.Count -eq 0) {
-        Write-Host '[No configured provider is available. Antigravity: /auth login | Gemini: set GEMINI_API | NVIDIA: set NVIDIA_API_KEY]' -ForegroundColor Yellow
+        Write-Host '[No provider configured]' -ForegroundColor Yellow
         return
     }
     $prov = ([string]$Provider).Trim().ToLowerInvariant()
@@ -491,7 +491,7 @@ function Select-GemmaModelInteractive {
         else { Write-Host "[Unknown provider '$Provider'. Known providers: antigravity, gemini, nvidia]" -ForegroundColor Yellow; return }
     }
     if ($prov -notin @($providers.ToArray())) {
-        Write-Host "[Provider '$prov' is not available. Antigravity: /auth login | Gemini: set GEMINI_API | NVIDIA: set NVIDIA_API_KEY]" -ForegroundColor Yellow
+        Write-Host "[Provider '$prov' is not available]" -ForegroundColor Yellow
         return
     }
 
@@ -846,7 +846,7 @@ function Invoke-GeminiModelSwitcher {
             $providerOnly = $matches[1].ToLowerInvariant()
             if ($providerOnly -in @('antigravity','gemini','nvidia')) {
                 if (-not (Get-GemmaModelProviderAvailable $providerOnly)) {
-                    Write-Host "[Provider '$providerOnly' is not available. Antigravity: /auth login | Gemini: set GEMINI_API | NVIDIA: set NVIDIA_API_KEY]" -ForegroundColor Yellow
+                    Write-Host "[Provider '$providerOnly' is not available]" -ForegroundColor Yellow
                     return
                 }
                 try {
@@ -867,7 +867,7 @@ function Invoke-GeminiModelSwitcher {
                 return
             }
             if (-not (Get-GemmaModelProviderAvailable $newProvider)) {
-                Write-Host "[Provider '$newProvider' is not available. Antigravity: /auth login | Gemini: set GEMINI_API | NVIDIA: set NVIDIA_API_KEY]" -ForegroundColor Yellow
+                Write-Host "[Provider '$newProvider' is not available]" -ForegroundColor Yellow
                 return
             }
             $resolved = Resolve-GemmaModelShorthand $newModel -Provider $newProvider
@@ -910,7 +910,7 @@ function Get-GemmaNvidiaApiKeys {
     $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     $keys = New-Object System.Collections.Generic.List[string]
     foreach ($v in [Environment]::GetEnvironmentVariables().GetEnumerator()) {
-        if (($v.Key -match '^(?i)(NVIDIA|NIM|NGC)_API') -and ($v.Key -notmatch '(?i)_(URL|BASE|ENDPOINT|HOST|PORT|MODEL|TIMEOUT|PROXY|VERSION)$')) {
+        if (($v.Key -match '^(?i)NVIDIA_API') -and ($v.Key -notmatch '(?i)_(URL|BASE|ENDPOINT|HOST|PORT|MODEL|TIMEOUT|PROXY|VERSION)$')) {
             $val = [string]$v.Value
             if (-not [string]::IsNullOrWhiteSpace($val) -and $seen.Add($val)) { [void]$keys.Add($val) }
         }
@@ -920,7 +920,7 @@ function Get-GemmaNvidiaApiKeys {
 
 function Get-GemmaNvidiaModels {
     $keys = @(Get-GemmaNvidiaApiKeys)
-    if ($keys.Count -eq 0) { throw 'No NVIDIA API key found. Set NVIDIA_API_KEY (or NIM_API_KEY / NGC_API_KEY).' }
+    if ($keys.Count -eq 0) { throw 'No NVIDIA API key found.' }
     $resp = Invoke-RestMethod -Uri 'https://integrate.api.nvidia.com/v1/models' -Method Get -Headers @{ Authorization = "Bearer $($keys[0])" } -TimeoutSec 30 -ErrorAction Stop
     $result = New-Object System.Collections.Generic.List[object]
     foreach ($m in @($resp.data)) {
@@ -5493,7 +5493,7 @@ if (-not $script:OneShot) {
         Write-Host ("[gemma-lite build 2026-12-19: win7-static-editor+gemini-ticker+queue-steer]") -ForegroundColor DarkGray
     }
     if (-not (Test-GemmaAnyCredentialPresent)) {
-        Write-Host "No API key or Antigravity OAuth token found. Run /auth login or set NVIDIA_API_KEY / GEMINI_API." -ForegroundColor Yellow
+        Write-Host '[No API key or Antigravity OAuth token found]' -ForegroundColor Yellow
     }
     Write-Host "Commands: /q /quit /exit | /new /clear | /dir [path|-] (/cd) | /diff <left> <right> [prompt] | /text <path> [prompt] | /file <path> [prompt] | /save | /exportsession [file] | /loadsession <file> | /shot [prompt] | /model [provider[:id]] | /effort [off|minimal|low|medium|high|xhigh|max] | /context [tokens|auto] | /verbose [on|off] | /sse [on|off|status] | /auth [login|status|logout] | /grounding [on|off|status] | /ask | /autopilot | /queue [list|add|run|steer|edit|rm|clear|mode] | /steer <msg> | /skills | /skill <name> | /status | /help | !<cmd>" -ForegroundColor DarkGray
     Write-Host "Mid-turn: Enter queues | Ctrl+Enter steers | Enter(empty) steers head | Up browses (Tab edit, Del rm, Esc back) | Ctrl+C cancels & pauses queue`n" -ForegroundColor DarkGray
@@ -6179,7 +6179,7 @@ while ($true) {
                 $requestHeaders = Get-AntigravityHeaders -AccessToken $accessToken
             } elseif ($usingNvidia) {
                 $nvidiaKeys = @(Get-GemmaNvidiaApiKeys)
-                if ($nvidiaKeys.Count -eq 0) { throw 'No NVIDIA API key found. Set NVIDIA_API_KEY (or NIM_API_KEY / NGC_API_KEY).' }
+                if ($nvidiaKeys.Count -eq 0) { throw 'No NVIDIA API key found.' }
                 $nvidiaPayload = ConvertTo-GemmaNvidiaPayload -GeminiPayload $payloadObj
                 if ($nvidiaOmitReasoningEffort -and $nvidiaPayload.Contains('reasoning_effort')) { [void]$nvidiaPayload.Remove('reasoning_effort') }
                 $jsonPayload = $nvidiaPayload | ConvertTo-Json -Depth 30
