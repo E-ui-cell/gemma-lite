@@ -102,7 +102,8 @@ $MIRA_MAX_HISTORY = 500                     # Interactive input history cap (Up/
 $MIRA_POWERSHELL_OUTPUT_WIDTH = 240
 $MIRA_SPINNER_INTERVAL_MS = 150
 $MIRA_CONSOLE_TITLE = 'GEMMA CLI'
-try { $Host.UI.RawUI.WindowTitle = $MIRA_CONSOLE_TITLE } catch {}
+function Update-GemmaWindowTitle { try { $Host.UI.RawUI.WindowTitle = "GEMMA LITE  $((Get-Location).Path)" } catch {} }
+Update-GemmaWindowTitle
 
 $API_KEY = $env:GEMINI_API
 
@@ -1549,7 +1550,7 @@ function Show-GemmaThoughtTicker {
         if ($pad -lt 0) { $pad = 0 }
         [Console]::Write(("`r[" + $script:GemmaTickerBuf + (' ' * $pad) + ']'))
         [Console]::ResetColor()
-        if ($NewLine) { [Console]::WriteLine() }
+        if ($NewLine) { [Console]::WriteLine(); [Console]::WriteLine() }
         $script:GemmaTickerActive = $false
         $script:GemmaTickerBuf = ''
     } else {
@@ -3343,6 +3344,23 @@ while ($true) {
     # ==========================================================================
     if ($trimmedInput -eq ".q" -or $trimmedInput -eq "quit") { break }
 
+        if ($trimmedInput -eq ".cd" -or $trimmedInput -match '^\.cd\s+(.+)$') {
+        $p = if ($Matches[1]) { $Matches[1].Trim().Trim('"').Trim("'") } else { '' }
+        if ([string]::IsNullOrWhiteSpace($p)) {
+            Write-Host ("`n[Current directory: " + (Get-Location).Path + "]") -ForegroundColor Cyan
+        } else {
+            $target = if ([System.IO.Path]::IsPathRooted($p)) { $p } else { Join-Path (Get-Location).Path $p }
+            if (Test-Path -LiteralPath $target -PathType Container) {
+                Set-Location -LiteralPath $target
+                [System.IO.Directory]::SetCurrentDirectory((Get-Location).ProviderPath)
+                if (Get-Command Update-GemmaWindowTitle -ErrorAction SilentlyContinue) { Update-GemmaWindowTitle }
+                Write-Host ("`n[Changed directory to: " + (Get-Location).Path + "]") -ForegroundColor Green
+            } else {
+                Write-Host ("`n[Directory not found: $p]") -ForegroundColor Red
+            }
+        }
+        continue
+    }
     if ($trimmedInput -eq "clear" -or $trimmedInput -eq ".clear") {
         $Contents.Clear()
         Clear-Host
@@ -4489,5 +4507,6 @@ while ($true) {
         # Exit only this turn; the interactive CLI remains alive.
     }
 }
+
 
 
