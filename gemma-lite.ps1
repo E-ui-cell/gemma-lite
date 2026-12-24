@@ -1427,7 +1427,14 @@ function Invoke-GemmaAntigravityRequest {
     param([System.Collections.IDictionary]$Payload, [string]$Model = $script:MODEL)
     $token = Get-AntigravityAccessToken
     $project = Get-AntigravityProject
-    $Payload.systemInstruction.role = 'user'
+    if ($Payload.systemInstruction -is [System.Collections.IDictionary]) {
+        $Payload.systemInstruction['role'] = 'user'
+    } else {
+        $Payload.systemInstruction = [ordered]@{
+            role = 'user'
+            parts = $Payload.systemInstruction.parts
+        }
+    }
     if ($Payload.Contains('safetySettings')) { [void]$Payload.Remove('safetySettings') }
     $requestId = 'agent-' + [guid]::NewGuid().ToString('N')
     $envelope = @{ project = $project; requestId = $requestId; request = $Payload; model = $Model; userAgent = 'antigravity'; requestType = 'agent' }
@@ -3918,7 +3925,16 @@ while ($true) {
         if ($usingAntigravityOAuth) {
             $accessToken = Get-AntigravityAccessToken
             $project = Get-AntigravityProject
-            $payloadObj = ($payloadObj | ConvertTo-Json -Depth 30 | ConvertFrom-Json); if ($null -ne $payloadObj.systemInstruction) { $payloadObj.systemInstruction.role = "user" }
+            if ($null -ne $payloadObj.systemInstruction) {
+                if ($payloadObj.systemInstruction -is [System.Collections.IDictionary]) {
+                    $payloadObj.systemInstruction['role'] = 'user'
+                } else {
+                    $payloadObj.systemInstruction = [ordered]@{
+                        role = 'user'
+                        parts = $payloadObj.systemInstruction.parts
+                    }
+                }
+            }
             if ($payloadObj.Contains("safetySettings")) { [void]$payloadObj.Remove("safetySettings") }
             $requestEnvelope = @{
                 project = $project
@@ -4607,6 +4623,7 @@ while ($true) {
         # Exit only this turn; the interactive CLI remains alive.
     }
 }
+
 
 
 
