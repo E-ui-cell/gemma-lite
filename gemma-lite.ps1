@@ -447,10 +447,10 @@ function ConvertTo-GemmaNvidiaPayload {
 }
 function Test-GemmaSseFallbackEligible {
     param([object]$ErrorRecord)
-    # True for transport/proxy failures where a blocking (non-streaming) request
-    # still has a chance of succeeding. HTTP API errors (4xx/5xx) are NOT retried.
+    # Never fall back to blocking when the user explicitly cancelled with Ctrl+C.
     $excCursor = $ErrorRecord.Exception
     while ($null -ne $excCursor) {
+        if ($excCursor -is [System.OperationCanceledException]) { return $false }
         try {
             $webResp = $excCursor.Response
             if ($null -ne $webResp) { return $false }
@@ -458,6 +458,84 @@ function Test-GemmaSseFallbackEligible {
         $excCursor = $excCursor.InnerException
     }
     return $true
+}
+
+function Test-GemmaCtrlCPressed {
+    try {
+        if ([Console]::IsInputRedirected) { return $false }
+        while ([Console]::KeyAvailable) {
+            $k = [Console]::ReadKey($true)
+            if ($k.Key -eq [ConsoleKey]::C -and (($k.Modifiers -band [ConsoleModifiers]::Control) -ne 0)) {
+                return $true
+            }
+        }
+    } catch {}
+    return $false
+}
+
+function Format-GemmaLiveStatusBar {
+    param(
+        [double]$ElapsedSeconds,
+        [string]$ModelName,
+        [int]$PromptTokens = 0,
+        [int]$CompletionTokens = 0,
+        [string]$Phase = ''
+    )
+    $w = Get-GemmaConsoleWidth
+    $statusWidth = [Math]::Max(20, $w - 1)
+    $secText = $ElapsedSeconds.ToString('0.0', [Globalization.CultureInfo]::InvariantCulture) + 's'
+    $left = if ([string]::IsNullOrWhiteSpace($Phase)) { "   $secText" } else { "   $secText [$Phase]" }
+    $right = ([string]$ModelName) + "  ↑ $PromptTokens  ↓ $CompletionTokens"
+    $ruleLen = [Math]::Min(36, [Math]::Max(3, $statusWidth - $left.Length - $right.Length - 6))
+    $gap = [Math]::Max(1, $statusWidth - $left.Length - $right.Length - $ruleLen - 2)
+    $line = $left + (' ' * $gap) + ([string][char]0x2500 * $ruleLen) + '  ' + $right
+    if ($line.Length -gt $statusWidth) { $line = $line.Substring(0, $statusWidth) }
+    return $line.PadRight($statusWidth)
+}
+
+function Write-GemmaPinnedStatusBar {
+    param([string]$Text, [ref]$PinnedRow)
+    try {
+        if ([Console]::IsOutputRedirected) { return }
+        $origLeft = [Console]::CursorLeft
+        $origTop = [Console]::CursorTop
+        $bufH = [Console]::BufferHeight
+
+        if ($null -eq $PinnedRow.Value -or $PinnedRow.Value -lt 0) {
+            if ($origTop + 1 -ge $bufH) {
+                [Console]::SetCursorPosition(0, $origTop)
+                [Console]::WriteLine()
+                $origTop = [Math]::Max(0, [Console]::CursorTop - 1)
+            }
+            $PinnedRow.Value = [Math]::Min($bufH - 1, $origTop + 1)
+        }
+
+        if ($PinnedRow.Value -ge 0 -and $PinnedRow.Value -lt $bufH) {
+            [Console]::SetCursorPosition(0, $PinnedRow.Value)
+            $prevFg = [Console]::ForegroundColor
+            [Console]::ForegroundColor = 'DarkGray'
+            [Console]::Write($Text)
+            [Console]::ForegroundColor = $prevFg
+            [Console]::SetCursorPosition([Math]::Min($origLeft, [Math]::Max(0, [Console]::BufferWidth - 1)), [Math]::Min($origTop, $bufH - 1))
+        }
+    } catch {}
+}
+
+function Clear-GemmaPinnedStatusBar {
+    param([ref]$PinnedRow)
+    try {
+        if ($null -eq $PinnedRow.Value -or $PinnedRow.Value -lt 0) { return }
+        $bufH = [Console]::BufferHeight
+        if ($PinnedRow.Value -lt $bufH) {
+            $w = [Math]::Max(1, (Get-GemmaConsoleWidth) - 1)
+            $origLeft = [Console]::CursorLeft
+            $origTop = [Console]::CursorTop
+            [Console]::SetCursorPosition(0, $PinnedRow.Value)
+            [Console]::Write(' ' * $w)
+            [Console]::SetCursorPosition(0, $PinnedRow.Value)
+        }
+    } catch {}
+    $PinnedRow.Value = $null
 }
 
 function Invoke-GemmaSseStream {
@@ -530,12 +608,16 @@ function Invoke-GemmaSseStream {
         $streamGotLine = $false
         while ($true) {
             while (-not $streamSpinnerTask.IsCompleted) {
+                if (Test-GemmaCtrlCPressed) {
+                    try { $request.Abort() } catch {}
+                    throw [System.OperationCanceledException]::new("Request cancelled by user (Ctrl+C).")
+                }
                 if (-not $streamGotLine -and -not $streamSpinnerActive) {
                     try { [Console]::ForegroundColor = 'DarkGray'; [Console]::Write(("`r" + $streamSpinnerFrames[$streamSpinnerIdx % 4] + '  ' + [math]::Round($streamSpinnerSw.Elapsed.TotalSeconds,1) + 's ')) } catch { }
                     $streamSpinnerActive = $true
                     $streamSpinnerIdx++
                 }
-                Start-Sleep -Milliseconds 150
+                Start-Sleep -Milliseconds 100
             }
             $line = $streamSpinnerTask.Result
             $streamSpinnerTask = $reader.ReadLineAsync()
@@ -549,7 +631,8 @@ function Invoke-GemmaSseStream {
             if ($null -eq $line) { break }
             if (-not $line.StartsWith("data:")) { continue }
             $data = $line.Substring(5).Trim()
-            if ($data -eq "" -or $data -eq "[DONE]") { break }
+            if ($data -eq "[DONE]") { break }
+            if ($data -eq "") { continue }
             try { $chunk = $data | ConvertFrom-Json } catch { continue }
 
             if ($null -ne $chunk.usage) { $usage = $chunk.usage }
@@ -889,7 +972,7 @@ function Invoke-AntigravityPost {
     # Antigravity deliberately uses a non-standard User-Agent. PowerShell 7
     # validates it with HttpClient; PowerShell 5.1 accepts it unchanged.
     $irmCommand = Get-Command Invoke-RestMethod
-    if ($irmCommand.Parameters.ContainsKey('SkipHeaderValidation')) {
+    if ($PSVersionTable.PSVersion.Major -ge 7 -and $irmCommand.Parameters.ContainsKey('SkipHeaderValidation')) {
         $requestParameters.SkipHeaderValidation = $true
     }
     return Invoke-RestMethod @requestParameters
@@ -1232,12 +1315,16 @@ function Invoke-GemmaAntigravityStream {
         $streamGotLine = $false
         while ($true) {
             while (-not $streamSpinnerTask.IsCompleted) {
+                if (Test-GemmaCtrlCPressed) {
+                    try { $request.Abort() } catch {}
+                    throw [System.OperationCanceledException]::new("Request cancelled by user (Ctrl+C).")
+                }
                 if (-not $streamGotLine -and -not $streamSpinnerActive) {
                     try { [Console]::ForegroundColor = 'DarkGray'; [Console]::Write(("`r" + $streamSpinnerFrames[$streamSpinnerIdx % 4] + '  ' + [math]::Round($streamSpinnerSw.Elapsed.TotalSeconds,1) + 's ')) } catch { }
                     $streamSpinnerActive = $true
                     $streamSpinnerIdx++
                 }
-                Start-Sleep -Milliseconds 150
+                Start-Sleep -Milliseconds 100
             }
             $line = $streamSpinnerTask.Result
             $streamSpinnerTask = $reader.ReadLineAsync()
@@ -1550,7 +1637,7 @@ function Show-GemmaThoughtTicker {
         if ($pad -lt 0) { $pad = 0 }
         [Console]::Write(("`r[" + $script:GemmaTickerBuf + (' ' * $pad) + ']'))
         [Console]::ResetColor()
-        if ($NewLine) { [Console]::WriteLine(); [Console]::WriteLine() }
+        if ($NewLine) { [Console]::WriteLine() }
         $script:GemmaTickerActive = $false
         $script:GemmaTickerBuf = ''
     } else {
@@ -2211,14 +2298,15 @@ function Build-GeminiPayload {
     # Gemini 3 uses thinkingLevel; Gemini 2.5 uses thinkingBudget.
     # This payload is shared by Gemini Developer API and Antigravity OAuth.
     if ($script:MODEL -match '(?i)gemini[-.]?3') {
-        if ($null -eq $payload.generationConfig) { $payload.generationConfig = @{} }
-        $level = switch ($script:Effort) {
-            'max' { 'HIGH' }
-            'xhigh' { 'HIGH' }
-            'off' { 'NONE' }
-            default { $script:Effort.ToUpperInvariant() }
+        if ($script:Effort -ne 'off') {
+            if ($null -eq $payload.generationConfig) { $payload.generationConfig = @{} }
+            $level = switch ($script:Effort) {
+                'max' { 'HIGH' }
+                'xhigh' { 'HIGH' }
+                default { $script:Effort.ToUpperInvariant() }
+            }
+            $payload.generationConfig.thinkingConfig = @{ thinkingLevel = $level; includeThoughts = $true }
         }
-        $payload.generationConfig.thinkingConfig = @{ thinkingLevel = $level; includeThoughts = $true }
     } elseif ($script:MODEL -match '(?i)gemini[-.]?2.5') {
         if ($null -eq $payload.generationConfig) { $payload.generationConfig = @{} }
         $thinkingBudget = switch ($script:Effort) {
@@ -3178,7 +3266,7 @@ function Invoke-GemmaEditFileTool {
     # Restore the original newline style; write atomically preserving the BOM.
     if ($eol -eq "`r`n") { $newText = $newText -replace "`n", "`r`n" }
     $enc = New-Object System.Text.UTF8Encoding($hasBom)
-    $tmp = "$full.tmp-edit"
+    $tmp = "$full." + [guid]::NewGuid().ToString("N") + ".tmp-edit"
     [System.IO.File]::WriteAllText($tmp, $newText, $enc)
     Move-Item -LiteralPath $tmp -Destination $full -Force
 
@@ -3345,7 +3433,7 @@ while ($true) {
     if ($trimmedInput -eq ".q" -or $trimmedInput -eq "quit") { break }
 
         if ($trimmedInput -eq ".cd" -or $trimmedInput -match '^\.cd\s+(.+)$') {
-        $p = if ($Matches[1]) { $Matches[1].Trim().Trim('"').Trim("'") } else { '' }
+        $p = if ($Matches -and $Matches[1]) { $Matches[1].Trim().Trim('"').Trim("'") } else { '' }
         if ([string]::IsNullOrWhiteSpace($p)) {
             Write-Host ("`n[Current directory: " + (Get-Location).Path + "]") -ForegroundColor Cyan
         } else {
@@ -3361,8 +3449,11 @@ while ($true) {
         }
         continue
     }
-    if ($trimmedInput -eq "clear" -or $trimmedInput -eq ".clear") {
+    if ($trimmedInput -ieq "clear" -or $trimmedInput -ieq ".clear") {
         $Contents.Clear()
+        if ($script:ToolMemory) { $script:ToolMemory.Clear() }
+        $script:LastPromptTokens = 0
+        $script:CurrentTurnAllowAll = $false
         Clear-Host
         Write-Host "History reset.`n" -ForegroundColor Yellow
         continue
@@ -3451,11 +3542,16 @@ while ($true) {
         continue
     }
 
-    if ($trimmedInput -eq "save" -or $trimmedInput -eq ".save") {
+    if ($trimmedInput -eq ".save") {
         if ($Contents.Count -gt 0) {
             $lastModelTurn = $Contents | Where-Object { $_.role -eq "model" } | Select-Object -Last 1
             if ($lastModelTurn) {
-                Save-GeminiCodeBlocks -Text $lastModelTurn.parts[0].text
+                $textPart = @($lastModelTurn.parts | Where-Object { $_.text }) | Select-Object -ExpandProperty text -Last 1
+                if ($textPart) {
+                    Save-GeminiCodeBlocks -Text $textPart
+                } else {
+                    Write-Host "`n[No text found in last model reply]" -ForegroundColor Yellow
+                }
             } else {
                 Write-Host "`n[No model reply found to extract code from]" -ForegroundColor Yellow
             }
@@ -3489,8 +3585,8 @@ while ($true) {
             continue
         }
         $fileName = if ($sessionName.EndsWith(".json")) { $sessionName } else { "$sessionName.json" }
-        if (Test-Path $fileName) {
-            $jsonContent = Get-Content -Path $fileName -Raw -Encoding UTF8
+        if (Test-Path -LiteralPath $fileName) {
+            $jsonContent = Get-Content -LiteralPath $fileName -Raw -Encoding UTF8
             $loadedData = $jsonContent | ConvertFrom-Json
             $Contents.Clear()
             foreach ($turn in $loadedData.Contents) { [void]$Contents.Add($turn) }
@@ -3506,6 +3602,10 @@ while ($true) {
     # ==========================================================================
     if ($trimmedInput.StartsWith("!")) {
         $commandToRun = $trimmedInput.Substring(1).Trim()
+        if ([string]::IsNullOrWhiteSpace($commandToRun)) {
+            Write-Host "`n[Usage: !<powershell-command>]" -ForegroundColor Yellow
+            continue
+        }
         Write-Host "`n[Executing local command: $commandToRun]" -ForegroundColor DarkYellow
         try {
             $cmdOutput = Invoke-Expression $commandToRun 2>&1 | Out-String
@@ -3558,13 +3658,13 @@ while ($true) {
         }
 
         $filePath = $filePath.Trim('"').Trim("'")
-        if (-not (Test-Path $filePath)) {
+        if (-not (Test-Path -LiteralPath $filePath)) {
             Write-Host "`n[Error: File not found -> $filePath]" -ForegroundColor Red
             continue
         }
 
         if (-not $isBinary) {
-            $fileContent = Get-Content -Path $filePath -Raw -Encoding UTF8
+            $fileContent = Get-Content -LiteralPath $filePath -Raw -Encoding UTF8
             Write-Host "`n[Loaded text file: $filePath]" -ForegroundColor DarkYellow
             $userParts = @( @{ text = "$promptText`n`n[File content of $filePath]:`n$fileContent" } )
         } else {
@@ -3818,7 +3918,7 @@ while ($true) {
         if ($usingAntigravityOAuth) {
             $accessToken = Get-AntigravityAccessToken
             $project = Get-AntigravityProject
-            $payloadObj.systemInstruction.role = "user"
+            $payloadObj = ($payloadObj | ConvertTo-Json -Depth 30 | ConvertFrom-Json); if ($null -ne $payloadObj.systemInstruction) { $payloadObj.systemInstruction.role = "user" }
             if ($payloadObj.Contains("safetySettings")) { [void]$payloadObj.Remove("safetySettings") }
             $requestEnvelope = @{
                 project = $project
@@ -3977,7 +4077,7 @@ while ($true) {
                         }
                         # Preserve the Antigravity client header verbatim on PowerShell 7.
                         $irmCommand = Get-Command Invoke-RestMethod
-                        if ($h.ContainsKey('User-Agent') -and $irmCommand.Parameters.ContainsKey('SkipHeaderValidation')) {
+                        if ($PSVersionTable.PSVersion.Major -ge 7 -and $h.ContainsKey('User-Agent') -and $irmCommand.Parameters.ContainsKey('SkipHeaderValidation')) {
                             $requestParameters.SkipHeaderValidation = $true
                         }
                         return Invoke-RestMethod @requestParameters
@@ -4507,6 +4607,21 @@ while ($true) {
         # Exit only this turn; the interactive CLI remains alive.
     }
 }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 
