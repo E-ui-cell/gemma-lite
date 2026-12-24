@@ -34,7 +34,7 @@ if ($script:CommandMode) { $Prompt = $ExplainCommand }
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
-Write-Host ("[gemma-lite build 2026-12-17c: sse+thought-signature+statusbar]") -ForegroundColor DarkGray
+
 
 # ==============================================================================
 # CONFIGURATION & PERSONA INJECTION
@@ -4623,6 +4623,7 @@ while ($true) {
         # Exit only this turn; the interactive CLI remains alive.
     }
 }
+
 
 
 
