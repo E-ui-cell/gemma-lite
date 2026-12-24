@@ -1392,8 +1392,19 @@ function Invoke-GemmaAntigravityStream {
     Show-GemmaThoughtTicker -Finalize -NewLine
 
     $reasonText = $script:_agyReason.ToString()
-    if ($reasonText -match '(?is)^\s*<think>(.*)</think>\s*$') { $reasonText = $Matches[1] }
     $answerText = $script:_agyAnswer.ToString()
+
+    if ([string]::IsNullOrWhiteSpace($answerText) -and -not [string]::IsNullOrWhiteSpace($reasonText)) {
+        if ($reasonText -match '(?is)^\s*<think>(.*)</think>\s*$') {
+            $answerText = $Matches[1].Trim()
+            $reasonText = ''
+        } else {
+            $answerText = $reasonText
+            $reasonText = ''
+        }
+    } else {
+        if ($reasonText -match '(?is)^\s*<think>(.*)</think>\s*$') { $reasonText = $Matches[1] }
+    }
 
     $parts = New-Object System.Collections.Generic.List[object]
     if ($reasonText) { [void]$parts.Add(@{ text = $reasonText; thought = $true }) }
@@ -4623,6 +4634,7 @@ while ($true) {
         # Exit only this turn; the interactive CLI remains alive.
     }
 }
+
 
 
 
