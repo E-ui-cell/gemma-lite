@@ -150,6 +150,8 @@ $MIRA_TOOL_OUTPUT_MAX_CHARS = 20000         # middle elision above this
 $MIRA_TOOL_OUTPUT_MAX_LINES = 2000          # middle elision above this line count
 $MIRA_TOOL_OUTPUT_MAX_LINE_CHARS = 2000     # per-line cap (minified bundles, base64)
 $MIRA_TOOL_REPEAT_LIMIT = 3                 # deny an identical tool call after N repeats in one turn (0 = off)
+$MIRA_COMPACTION_KEEP_TOKENS = 15000        # recent history kept verbatim, in estimated tokens (AGE-J3)
+$MIRA_COMPACTION_STUB_MIN_CHARS = 2000      # older tool results bigger than this collapse to a stub (HIST-J3)
 $MIRA_CONFIG_FILE = $(if ($env:GEMMA_CONFIG) { $env:GEMMA_CONFIG } else { Join-Path (Join-Path $HOME '.gemma') 'config.json' })
 $MIRA_SESSIONS_DIR = Join-Path (Join-Path $HOME '.gemma') 'sessions'
 $MIRA_AUTOSAVE = $true                      # save the conversation after every completed turn
@@ -3263,12 +3265,51 @@ function Get-GemmaToolOutput {
     return @{ id=$Id; name=$entry.name; total_chars=$full.Length; start=$Start; length=$take; more=($Start+$take -lt $full.Length); chunk=$chunk }
 }
 
+# AGE-J3: retention is measured in estimated tokens, not in message count, so a
+# turn with three huge tool results cannot crowd out the last ten small ones.
+# ~4 characters per token, the same estimate the budget check already uses.
+function Get-GemmaTurnTokenEstimate {
+    param($Turn)
+    if ($null -eq $Turn) { return 0 }
+    $chars = 0
+    foreach ($part in @($Turn.parts)) {
+        if ($null -eq $part) { continue }
+        try {
+            if ($null -ne $part.text) { $chars += ([string]$part.text).Length }
+            if ($null -ne $part.functionCall) { $chars += ([string]($part.functionCall.args | ConvertTo-Json -Depth 10 -Compress)).Length }
+            if ($null -ne $part.functionResponse) { $chars += ([string]($part.functionResponse.response | ConvertTo-Json -Depth 10 -Compress)).Length }
+            if ($null -ne $part.inline_data) { $chars += 64 }
+        } catch { $chars += 32 }
+    }
+    return [int]($chars / 4.0)
+}
+
+# How many turns from the end fit in the keep budget (always at least $MinTurns).
+function Get-GemmaRecentTurnCount {
+    param([int]$KeepTokens, [int]$MinTurns = 2)
+    $count = 0
+    $used = 0
+    for ($i = $Contents.Count - 1; $i -ge 0; $i--) {
+        $cost = Get-GemmaTurnTokenEstimate -Turn $Contents[$i]
+        if ($count -ge $MinTurns -and ($used + $cost) -gt $KeepTokens) { break }
+        $used += $cost
+        $count++
+        if ($used -gt ($KeepTokens * 4)) { break }
+    }
+    if ($count -lt $MinTurns) { $count = [Math]::Min($Contents.Count, $MinTurns) }
+    return $count
+}
+
 function Invoke-GemmaContextCompaction {
-    param([int]$KeepRecentTurns = 6)
+    param([int]$KeepRecentTurns = 0, [int]$KeepTokens = 0)
     # Replace large functionResponse payloads in OLD turns with short stubs.
     # User/model text turns are kept. Returns number of turns compacted.
+    # AGE-J3: retention is token-based by default; -KeepRecentTurns still works when
+    # passed explicitly (it is the floor, not the rule).
+    if ($KeepTokens -le 0) { $KeepTokens = [int]$MIRA_COMPACTION_KEEP_TOKENS }
+    $recentTurns = Get-GemmaRecentTurnCount -KeepTokens $KeepTokens -MinTurns ([Math]::Max(2, $KeepRecentTurns))
     $compacted = 0
-    $limit = $Contents.Count - $KeepRecentTurns
+    $limit = $Contents.Count - $recentTurns
     if ($limit -lt 1) { return 0 }
     for ($i = 0; $i -lt $limit; $i++) {
         $turn = $Contents[$i]
@@ -3282,7 +3323,7 @@ function Invoke-GemmaContextCompaction {
             if ($null -eq $fr) { continue }
             $json = $null
             try { $json = $fr.response | ConvertTo-Json -Depth 20 -Compress } catch { $json = '' }
-            if ($json -and $json.Length -gt 4000) {
+            if ($json -and $json.Length -gt [int]$MIRA_COMPACTION_STUB_MIN_CHARS) {
                 $name = [string]$fr.name
                 # Keep the protobuf-valid shape: functionResponse.response must be a
                 # Struct with only known fields. Replacing it with {status,note} made
@@ -5123,8 +5164,10 @@ public static class GemmaNativeWindowsDpi {
                 }
             }
             $preEstimateTokens = [int]($preEstimateChars / 4.0)
-            if ($preEstimateTokens -gt $MIRA_CONTEXT_TOKEN_BUDGET) {
-                $prunedPre = Invoke-GemmaContextCompaction -KeepRecentTurns 6
+            # AGE-J3: never compact in the middle of a tool sequence - the model is
+            # looking at the answers it just got. Round 1 is a turn boundary.
+            if ($preEstimateTokens -gt $MIRA_CONTEXT_TOKEN_BUDGET -and [int]$toolRounds -le 1) {
+                $prunedPre = Invoke-GemmaContextCompaction
                 $imgDroppedPre = if (Get-Command Remove-GemmaConsumedImages -ErrorAction SilentlyContinue) { Remove-GemmaConsumedImages -History $Contents -FromIndex $turnStartCount } else { 0 }
                 $trimmedPre = Invoke-GemmaHistoryTrim -History $Contents -BudgetTokens $MIRA_CONTEXT_TOKEN_BUDGET -KeepRecentTurns 4
                 if ($prunedPre -gt 0 -or $imgDroppedPre -gt 0 -or $trimmedPre -gt 0) {
