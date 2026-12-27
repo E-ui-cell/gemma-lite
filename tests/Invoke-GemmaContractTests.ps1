@@ -17,16 +17,17 @@ param(
     [string]$Path = (Join-Path (Split-Path -Parent $PSScriptRoot) 'gemma-lite.ps1')
 )
 
-$script:Failures = 0
-$script:Checks = 0
+# Counters live in one object: a nested property cannot be clobbered by a
+# same-named script variable the way $script:Checks was ($checks = array).
+$script:Stats = [pscustomobject]@{ Checks = 0; Failures = 0 }
 
 function Check {
     param([string]$Name, [bool]$Ok, [string]$Detail = '')
-    $script:Checks++
+    $script:Stats.Checks++
     if ($Ok) {
         Write-Host ("  PASS  " + $Name) -ForegroundColor Green
     } else {
-        $script:Failures++
+        $script:Stats.Failures++
         Write-Host ("  FAIL  " + $Name) -ForegroundColor Red
         if ($Detail) { Write-Host ("        " + $Detail) -ForegroundColor DarkRed }
     }
@@ -174,14 +175,14 @@ $totalFunctions = ([regex]::Matches($text, '(?m)^function ')).Count
 Check -Name "no function was lost in the split" -Ok ($totalFunctions -ge 90) -Detail ("found " + $totalFunctions + " function definitions")
 
 # ---------------------------------------------------------------- 7. transport budgets stay conservative
-$checks = @(
+$budgetChecks = @(
     @{ Name = 'response timeout knob exists'; Pattern = '\$MIRA_HTTP_RESPONSE_TIMEOUT_SEC\s*=\s*(\d+)' },
     @{ Name = 'idle timeout knob exists'; Pattern = '\$MIRA_HTTP_IDLE_TIMEOUT_SEC\s*=\s*(\d+)' },
     @{ Name = 'read/write timeout knob exists'; Pattern = '\$MIRA_HTTP_READ_WRITE_TIMEOUT_SEC\s*=\s*(\d+)' },
     @{ Name = 'compaction keep-tokens knob exists'; Pattern = '\$MIRA_COMPACTION_KEEP_TOKENS\s*=\s*(\d+)' },
     @{ Name = 'tool repeat limit knob exists'; Pattern = '\$MIRA_TOOL_REPEAT_LIMIT\s*=\s*(\d+)' }
 )
-foreach ($c in $checks) {
+foreach ($c in $budgetChecks) {
     $m = [regex]::Match($text, $c.Pattern)
     Check -Name $c.Name -Ok ($m.Success -and [int]$m.Groups[1].Value -gt 0) -Detail "missing or zero"
 }
@@ -193,9 +194,9 @@ Check -Name "Ctrl+C during a tool maps to GEMMA_CANCEL_REQUEST" -Ok ($text -matc
 
 # ---------------------------------------------------------------- summary
 Write-Host ""
-if ($script:Failures -eq 0) {
-    Write-Host ("OK  " + $script:Checks + " checks passed") -ForegroundColor Green
+if ($script:Stats.Failures -eq 0) {
+    Write-Host ("OK  " + $script:Stats.Checks + " checks passed") -ForegroundColor Green
     exit 0
 }
-Write-Host ("FAILED  " + $script:Failures + " of " + $script:Checks + " checks") -ForegroundColor Red
+Write-Host ("FAILED  " + $script:Stats.Failures + " of " + $script:Stats.Checks + " checks") -ForegroundColor Red
 exit 1
