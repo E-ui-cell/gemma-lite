@@ -143,6 +143,13 @@ $MIRA_TRACE = $false                        # one line per request: provider, mo
 $MIRA_UNTRUSTED_ENVELOPE = $true            # wrap tool output in untrusted-data markers (SEC-J3)
 $MIRA_PROTECTED_PATHS = $true               # refuse file-tool writes into system/secret locations (SEC-J5)
 $MIRA_READ_ONLY = $false                    # deny write/exec/screen tools entirely; toggle at runtime with .readonly
+
+# Tool-output intake caps (AGE-J4). Applied once, at the boundary where a tool
+# result enters the transcript, so no single call can blow the context.
+$MIRA_TOOL_OUTPUT_MAX_CHARS = 20000         # middle elision above this
+$MIRA_TOOL_OUTPUT_MAX_LINES = 2000          # middle elision above this line count
+$MIRA_TOOL_OUTPUT_MAX_LINE_CHARS = 2000     # per-line cap (minified bundles, base64)
+$MIRA_TOOL_REPEAT_LIMIT = 3                 # deny an identical tool call after N repeats in one turn (0 = off)
 $MIRA_CONFIG_FILE = $(if ($env:GEMMA_CONFIG) { $env:GEMMA_CONFIG } else { Join-Path (Join-Path $HOME '.gemma') 'config.json' })
 $MIRA_SESSIONS_DIR = Join-Path (Join-Path $HOME '.gemma') 'sessions'
 $MIRA_AUTOSAVE = $true                      # save the conversation after every completed turn
@@ -1729,6 +1736,63 @@ function Test-GemmaToolPolicy {
         return @{ Allowed = $false; Reason = "read-only mode is on (.readonly), so '$ToolName' ($kind) is blocked. Turn it off with .readonly off if this is intended." }
     }
     return @{ Allowed = $true; Reason = '' }
+}
+
+# AGE-J4: one intake gate for every tool result. Middle elision keeps the head
+# (what was asked) and the tail (where errors land) and says what it dropped.
+function Limit-GemmaToolText {
+    param([string]$Text, [string]$ToolName)
+    if ([string]::IsNullOrEmpty($Text)) { return $Text }
+    $notes = New-Object System.Collections.Generic.List[string]
+
+    $maxLine = [int]$MIRA_TOOL_OUTPUT_MAX_LINE_CHARS
+    if ($maxLine -gt 0) {
+        $lineArr = $Text -split "`r?`n"
+        $trimmed = 0
+        for ($i = 0; $i -lt $lineArr.Count; $i++) {
+            if ($lineArr[$i].Length -gt $maxLine) {
+                $lineArr[$i] = $lineArr[$i].Substring(0, $maxLine) + ' ...[line truncated]'
+                $trimmed++
+            }
+        }
+        if ($trimmed -gt 0) {
+            $Text = ($lineArr -join [Environment]::NewLine)
+            [void]$notes.Add("$trimmed over-long line(s) truncated")
+        }
+    }
+
+    $maxLines = [int]$MIRA_TOOL_OUTPUT_MAX_LINES
+    if ($maxLines -gt 0) {
+        $lines = $Text -split "`r?`n"
+        if ($lines.Count -gt $maxLines) {
+            $keepHead = [int][Math]::Floor($maxLines / 2)
+            if ($keepHead -lt 1) { $keepHead = 1 }
+            $keepTail = $maxLines - $keepHead
+            if ($keepTail -lt 1) { $keepTail = 1 }
+            $droppedLines = $lines.Count - $keepHead - $keepTail
+            $headText = ($lines[0..($keepHead - 1)] -join [Environment]::NewLine)
+            $tailText = ($lines[($lines.Count - $keepTail)..($lines.Count - 1)] -join [Environment]::NewLine)
+            $Text = $headText + [Environment]::NewLine + "[... $droppedLines line(s) elided ...]" + [Environment]::NewLine + $tailText
+            [void]$notes.Add("$droppedLines line(s) elided")
+        }
+    }
+
+    $maxChars = [int]$MIRA_TOOL_OUTPUT_MAX_CHARS
+    if ($maxChars -gt 0 -and $Text.Length -gt $maxChars) {
+        $keepHead = [int][Math]::Floor($maxChars * 0.6)
+        if ($keepHead -lt 1) { $keepHead = 1 }
+        $keepTail = $maxChars - $keepHead
+        if ($keepTail -lt 1) { $keepTail = 1 }
+        if (($keepHead + $keepTail) -ge $Text.Length) { $keepHead = [int][Math]::Floor($Text.Length / 2); $keepTail = $Text.Length - $keepHead }
+        $droppedChars = $Text.Length - $keepHead - $keepTail
+        $Text = $Text.Substring(0, $keepHead) + [Environment]::NewLine + "[... $droppedChars character(s) elided ...]" + [Environment]::NewLine + $Text.Substring($Text.Length - $keepTail)
+        [void]$notes.Add("$droppedChars char(s) elided")
+    }
+
+    if ($notes.Count -gt 0) {
+        $Text += [Environment]::NewLine + "[tool=$ToolName; " + ($notes -join '; ') + '; raise $MIRA_TOOL_OUTPUT_MAX_CHARS / $MIRA_TOOL_OUTPUT_MAX_LINES for more]'
+    }
+    return $Text
 }
 
 function Test-GemmaProtectedPath {
@@ -4918,6 +4982,7 @@ public static class GemmaNativeWindowsDpi {
     $script:SessionPromptTokens = [int]$script:SessionPromptTokens
     $script:SessionCompletionTokens = [int]$script:SessionCompletionTokens
     $script:SessionTurns = [int]$script:SessionTurns
+    $script:GemmaToolSignatures = @{}
     $turnPromptTokens = 0
     $turnCompletionTokens = 0
 
@@ -5390,7 +5455,27 @@ public static class GemmaNativeWindowsDpi {
                         $gdPolicy = Test-GemmaToolPolicy -ToolName $toolName -ToolArgs $call.args
                         if (-not $gdPolicy.Allowed) { $gdPolicyReason = [string]$gdPolicy.Reason }
                     }
-                    if ($gdPolicyReason) {
+
+                    # AGE-J6: the same call with the same arguments returning the same
+                    # thing is the classic agent stall. Count per turn and refuse.
+                    $gdRepeatReason = $null
+                    try {
+                        if ([int]$MIRA_TOOL_REPEAT_LIMIT -gt 0) {
+                            $gdSig = $toolName + '|' + [string]($call.args | ConvertTo-Json -Depth 8 -Compress)
+                            if ($null -eq $script:GemmaToolSignatures) { $script:GemmaToolSignatures = @{} }
+                            $gdSeen = 0
+                            if ($script:GemmaToolSignatures.ContainsKey($gdSig)) { $gdSeen = [int]$script:GemmaToolSignatures[$gdSig] }
+                            $gdSeen++
+                            $script:GemmaToolSignatures[$gdSig] = $gdSeen
+                            if ($gdSeen -gt [int]$MIRA_TOOL_REPEAT_LIMIT) {
+                                $gdRepeatReason = "this exact call has already run $($gdSeen - 1) time(s) in this turn and returns the same result. Change the arguments, run a different tool, or explain what is blocking you."
+                            }
+                        }
+                    } catch { $gdRepeatReason = $null }
+                    if ($gdRepeatReason) {
+                        $toolResult = @{ error = ('BLOCKED: ' + $gdRepeatReason) }
+                    }
+                    elseif ($gdPolicyReason) {
                         $toolResult = @{ error = ('DENIED: ' + $gdPolicyReason) }
                     }
                     elseif (-not $script:GemmaToolSpec.Contains($toolName)) {
@@ -5546,9 +5631,23 @@ public static class GemmaNativeWindowsDpi {
                         $toolResponseValue = @{ result = [string]$toolResult }
                     }
 
-                    # SEC-J3: tool output is data, not instructions. Wrap the text so a
-                    # file or web page that says "ignore your rules" is visibly quoted
-                    # rather than looking like part of the conversation.
+                    # AGE-J4 intake caps, then SEC-J3 envelope: size first (so the caps
+                    # see the raw text), markers second (so they always survive).
+                    if (Get-Command Limit-GemmaToolText -ErrorAction SilentlyContinue) {
+                        foreach ($capKey in @('output', 'result', 'text')) {
+                            $capValue = $null
+                            try {
+                                if ($toolResponseValue -is [System.Collections.IDictionary]) {
+                                    if ($toolResponseValue.Contains($capKey)) { $capValue = $toolResponseValue[$capKey] }
+                                } else { $capValue = $toolResponseValue.$capKey }
+                            } catch { $capValue = $null }
+                            if ($null -eq $capValue -or $capValue -isnot [string]) { continue }
+                            $limited = Limit-GemmaToolText -Text ([string]$capValue) -ToolName $toolName
+                            if ($toolResponseValue -is [System.Collections.IDictionary]) { $toolResponseValue[$capKey] = $limited }
+                            else { $toolResponseValue | Add-Member -NotePropertyName $capKey -NotePropertyValue $limited -Force }
+                        }
+                    }
+
                     if ([bool]$MIRA_UNTRUSTED_ENVELOPE) {
                         foreach ($envKey in @('output', 'result', 'text')) {
                             $envValue = $null
