@@ -142,6 +142,7 @@ $MIRA_GATE_SCREEN_TOOLS = $true             # ask before screen capture / clipbo
 $MIRA_TRACE = $false                        # one line per request: provider, model, transport, seconds
 $MIRA_UNTRUSTED_ENVELOPE = $true            # wrap tool output in untrusted-data markers (SEC-J3)
 $MIRA_PROTECTED_PATHS = $true               # refuse file-tool writes into system/secret locations (SEC-J5)
+$MIRA_READ_ONLY = $false                    # deny write/exec/screen tools entirely; toggle at runtime with .readonly
 $MIRA_CONFIG_FILE = $(if ($env:GEMMA_CONFIG) { $env:GEMMA_CONFIG } else { Join-Path (Join-Path $HOME '.gemma') 'config.json' })
 $MIRA_SESSIONS_DIR = Join-Path (Join-Path $HOME '.gemma') 'sessions'
 $MIRA_AUTOSAVE = $true                      # save the conversation after every completed turn
@@ -1715,6 +1716,20 @@ $script:GemmaProtectedPathPatterns = @(
     '(\|^)\.gnupg(\|$)',
     '(\|^)\.azure(\|$)'
 )
+
+# SEC-J2 / SEC-J7: one place decides whether a tool may run at all. The approval
+# prompt answers "did the user agree to this call"; the policy answers "is this
+# class of action allowed in the current mode", and it is checked first.
+$script:ReadOnlyMode = [bool]$MIRA_READ_ONLY
+
+function Test-GemmaToolPolicy {
+    param([string]$ToolName, $ToolArgs)
+    $kind = Get-GemmaToolKind -ToolName $ToolName
+    if ($script:ReadOnlyMode -and ($kind -in @('write', 'exec', 'screen'))) {
+        return @{ Allowed = $false; Reason = "read-only mode is on (.readonly), so '$ToolName' ($kind) is blocked. Turn it off with .readonly off if this is intended." }
+    }
+    return @{ Allowed = $true; Reason = '' }
+}
 
 function Test-GemmaProtectedPath {
     param([string]$FullPath)
@@ -3315,7 +3330,7 @@ $script:MiraHistoryMax = $MIRA_MAX_HISTORY
 # Mira owns the console input buffer through Read-GemLineFallback.
 $script:UsePSReadLine = $false
 
-$script:GemCommands = @('.q','.clear','.diff','.file','.text','.save','.undo','.tools','.retry','.last','.copy','.usage','.sessions','.exportsession','.loadsession','.shot','.model','.effort','.verbose','.sse','.auth','.grounding','.ask','.autopilot','.skills','.skill')
+$script:GemCommands = @('.q','.clear','.diff','.file','.text','.save','.undo','.tools','.retry','.last','.copy','.usage','.sessions','.exportsession','.loadsession','.shot','.model','.effort','.verbose','.sse','.auth','.grounding','.ask','.autopilot','.readonly','.skills','.skill')
 
 function Get-GemCommands([string]$p) {
     @(
@@ -4167,7 +4182,7 @@ function Repair-GemmaMessages {
 # Short interactive entry points: -p asks Mira; -e generates a command without running it.
 if (-not $script:OneShot) {
     try { Clear-Host } catch {}
-    Write-Host "Commands: '.q' | '.clear' | '.save' | '.undo' | '.tools' | '.retry' | '.last' | '.copy' | '.usage' | '.sessions' | '.exportsession' | '.loadsession' | '.diff' | '.text' | '.file' | '.shot' | '.model [provider:model-id]' | '.effort' | '.verbose' | '.sse' | '.auth' | '.grounding' | '.ask' | '.autopilot' | '.skills' | '.skill <name>' | '!<cmd>' | '-p <request>' | '-e <command request>'`n" -ForegroundColor DarkGray
+    Write-Host "Commands: '.q' | '.clear' | '.save' | '.undo' | '.tools' | '.retry' | '.last' | '.copy' | '.usage' | '.sessions' | '.exportsession' | '.loadsession' | '.diff' | '.text' | '.file' | '.shot' | '.model [provider:model-id]' | '.effort' | '.verbose' | '.sse' | '.auth' | '.grounding' | '.ask' | '.autopilot' | '.readonly [on|off]' | '.skills' | '.skill <name>' | '!<cmd>' | '-p <request>' | '-e <command request>'`n" -ForegroundColor DarkGray
 }
 
 # ==============================================================================
@@ -4315,6 +4330,14 @@ while ($true) {
     }
     if ($trimmedInput -ieq '.autopilot') {
         Invoke-GemmaPermissionCommand -Mode autopilot
+        continue
+    }
+    if ($trimmedInput -match '^\.readonly(?:\s+(on|off|status))?$') {
+        $roArg = ''
+        if ($trimmedInput.Length -gt 9) { $roArg = $trimmedInput.Substring(9).Trim().ToLowerInvariant() }
+        if ($roArg -in @('on', 'true', '1', 'yes')) { $script:ReadOnlyMode = $true }
+        elseif ($roArg -in @('off', 'false', '0', 'no')) { $script:ReadOnlyMode = $false }
+        Write-Host ("[Read-only mode: {0}]" -f $(if ($script:ReadOnlyMode) { 'ON - write/exec/screen tools are denied' } else { 'OFF' })) -ForegroundColor $(if ($script:ReadOnlyMode) { 'Yellow' } else { 'Green' })
         continue
     }
 
@@ -5359,10 +5382,18 @@ public static class GemmaNativeWindowsDpi {
                 foreach ($call in $functionCalls) {
                     $toolName = [string]$call.name
 
-                    # Registry checks before any handler runs: an unknown name or a
-                    # missing required argument turns into a message the model can act
-                    # on, instead of a handler failing halfway through.
-                    if (-not $script:GemmaToolSpec.Contains($toolName)) {
+                    # Registry + policy checks before any handler runs: an unknown name,
+                    # a denied tool class or a missing argument turns into a message the
+                    # model can act on, instead of a handler failing halfway through.
+                    $gdPolicyReason = $null
+                    if ($script:GemmaToolSpec.Contains($toolName)) {
+                        $gdPolicy = Test-GemmaToolPolicy -ToolName $toolName -ToolArgs $call.args
+                        if (-not $gdPolicy.Allowed) { $gdPolicyReason = [string]$gdPolicy.Reason }
+                    }
+                    if ($gdPolicyReason) {
+                        $toolResult = @{ error = ('DENIED: ' + $gdPolicyReason) }
+                    }
+                    elseif (-not $script:GemmaToolSpec.Contains($toolName)) {
                         $gUnknown = New-Object System.Collections.Generic.List[string]
                         foreach ($k in $script:GemmaToolSpec.Keys) { [void]$gUnknown.Add([string]$k) }
                         $toolResult = @{ error = "Unknown tool '$toolName'. Available tools: " + ($gUnknown -join ', ') }
