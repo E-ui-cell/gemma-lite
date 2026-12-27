@@ -154,6 +154,7 @@ $MIRA_COMPACTION_KEEP_TOKENS = 15000        # recent history kept verbatim, in e
 $MIRA_COMPACTION_STUB_MIN_CHARS = 2000      # older tool results bigger than this collapse to a stub (HIST-J3)
 $MIRA_MEDIA_DEDUPE = $true                  # send one copy of an identical inline image (SESS-J5)
 $MIRA_CACHE_DISCIPLINE = $true              # warn when the request prefix changes (prompt cache miss, AGE-J7)
+$MIRA_BATCH_MAX_ITEMS = 12                  # read_files / run_commands items per call (AGE-J5)
 $MIRA_CONFIG_FILE = $(if ($env:GEMMA_CONFIG) { $env:GEMMA_CONFIG } else { Join-Path (Join-Path $HOME '.gemma') 'config.json' })
 $MIRA_SESSIONS_DIR = Join-Path (Join-Path $HOME '.gemma') 'sessions'
 $MIRA_AUTOSAVE = $true                      # save the conversation after every completed turn
@@ -1690,7 +1691,7 @@ function Invoke-GemmaWebSearch {
 $script:CurrentTurnAllowAll = $false
 
 # Tools that only inspect and therefore never need confirmation.
-$script:GemmaAutoApproveTools = @('get_current_datetime', 'get_tool_output', 'read_file', 'grep', 'glob', 'list_dir')
+$script:GemmaAutoApproveTools = @('get_current_datetime', 'get_tool_output', 'read_file', 'read_files', 'grep', 'glob', 'list_dir')
 
 # One table describing every tool the model can call (EXEC-J4): what it does to
 # the machine (Kind drives the approval gate), which arguments it needs, and the
@@ -1705,6 +1706,7 @@ $script:GemmaToolSpec = [ordered]@{
     get_current_datetime = @{ Kind = 'read';   Required = @();                      Summary = 'Host date, time, weekday, timezone' }
     get_tool_output      = @{ Kind = 'read';   Required = @('id');                  Summary = 'Page through an offloaded tool output by id' }
     read_file            = @{ Kind = 'read';   Required = @('path');                Summary = 'Read a text file with line numbers' }
+    read_files           = @{ Kind = 'read';   Required = @('paths');               Summary = 'Read several files in one call' }
     list_dir             = @{ Kind = 'read';   Required = @('path');                Summary = 'List one directory level' }
     glob                 = @{ Kind = 'read';   Required = @('pattern');             Summary = 'Find files by pattern' }
     grep                 = @{ Kind = 'read';   Required = @('pattern');             Summary = 'Regex search across files' }
@@ -1716,6 +1718,7 @@ $script:GemmaToolSpec = [ordered]@{
     quick_web            = @{ Kind = 'net';    Required = @('action');              Summary = 'Weather / public IP / cheat sheets' }
     screenshot           = @{ Kind = 'screen'; Required = @();                      Summary = 'Capture the screen and send it to the model' }
     run_powershell       = @{ Kind = 'exec';   Required = @('command');             Summary = 'Run a PowerShell command on the host' }
+    run_commands         = @{ Kind = 'exec';   Required = @('commands');            Summary = 'Run several PowerShell commands in one call' }
 }
 
 # SEC-J5: locations the file tools must never write to, whatever the model asks
@@ -2040,6 +2043,45 @@ function Invoke-GemmaReadFileTool {
     }
 }
 
+# AGE-J5: read several files in one round-trip. Per-file budget shrinks so the
+# whole answer still fits one context window.
+function Invoke-GemmaReadFilesTool {
+    param([string[]]$Paths, [int]$StartLine = 1, [int]$LineCount = 0)
+    $real = @($Paths | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+    if ($real.Count -eq 0) { return @{ error = 'read_files requires at least one path.' } }
+    if ($real.Count -gt [int]$MIRA_BATCH_MAX_ITEMS) {
+        $real = @($real | Select-Object -First ([int]$MIRA_BATCH_MAX_ITEMS))
+    }
+    $perFile = [int][Math]::Floor([int]$MIRA_FILE_TOOL_MAX_CHARS / [Math]::Max(1, $real.Count))
+    if ($perFile -lt 2000) { $perFile = 2000 }
+    $sb = New-Object System.Text.StringBuilder
+    $read = 0
+    $failed = 0
+    foreach ($pathItem in $real) {
+        $one = Invoke-GemmaReadFileTool -Path ([string]$pathItem) -StartLine $StartLine -LineCount $LineCount
+        [void]$sb.AppendLine(('===== {0} =====' -f [string]$pathItem))
+        if ($null -ne $one.error) {
+            [void]$sb.AppendLine([string]$one.error)
+            $failed++
+        } else {
+            $text = [string]$one.output
+            if ($text.Length -gt $perFile) {
+                $head = [int][Math]::Floor($perFile * 0.7)
+                $tail = $perFile - $head
+                $text = $text.Substring(0, $head) + [Environment]::NewLine + "[... $($text.Length - $perFile) char(s) elided; read this file on its own for the rest ...]" + [Environment]::NewLine + $text.Substring($text.Length - $tail)
+            }
+            [void]$sb.AppendLine($text)
+            $read++
+        }
+        if ($sb.Length -ge ([int]$MIRA_FILE_TOOL_MAX_CHARS * 2)) {
+            [void]$sb.AppendLine('[read_files stopped early: character budget reached - read the remaining files separately]')
+            break
+        }
+    }
+    [void]$sb.Append(("[read_files: {0} read, {1} failed]" -f $read, $failed))
+    return @{ output = $sb.ToString(); files_read = $read; files_failed = $failed }
+}
+
 function Invoke-GemmaGrepTool {
     param([string]$Pattern, [string]$Path = '.', [string]$Glob = '', [int]$MaxResults = 0)
     if ([string]::IsNullOrWhiteSpace($Pattern)) { return @{ error = 'grep requires a pattern.' } }
@@ -2274,6 +2316,52 @@ function Invoke-GemmaUndoLastWrite {
     } catch {
         Write-Host "`n[Undo] failed: $($_.Exception.Message)" -ForegroundColor Red
     }
+}
+
+# AGE-J5: several commands, one approval, one round-trip. One child process runs
+# them in order under a single timeout so a batch cannot multiply the wait.
+function Invoke-GemmaRunCommandsTool {
+    param([string[]]$Commands, [int]$TimeoutSeconds = 0)
+    $real = @($Commands | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+    if ($real.Count -eq 0) { return @{ error = 'run_commands requires at least one command.' } }
+    if ($real.Count -gt [int]$MIRA_BATCH_MAX_ITEMS) { $real = @($real | Select-Object -First ([int]$MIRA_BATCH_MAX_ITEMS)) }
+    if ($real.Count -eq 1) { return Invoke-GemmaPowerShellTool -Command ([string]$real[0]) }
+
+    $detail = New-Object System.Collections.Generic.List[string]
+    [void]$detail.Add("Run $($real.Count) PowerShell commands in sequence on the local host:")
+    $cmdIndex = 0
+    foreach ($c in $real) {
+        $cmdIndex++
+        $cl = [string]$c
+        if ($cl.Length -gt 200) { $cl = $cl.Substring(0, 200) + '...' }
+        [void]$detail.Add("  [$cmdIndex] $cl")
+    }
+    if (-not (Test-GemmaToolApproval -ToolName 'run_commands' -ToolArgs @{ commands = ($real -join ' ; ') } -Detail ($detail -join [Environment]::NewLine))) {
+        return @{ approved = $false; output = 'DENIED: the user did not approve this command batch (run_commands).' }
+    }
+    if ($TimeoutSeconds -le 0) { $TimeoutSeconds = [int]$MIRA_TOOL_TIMEOUT_SEC }
+    if ($TimeoutSeconds -le 0) { $TimeoutSeconds = 300 }
+
+    $lines = New-Object System.Collections.Generic.List[string]
+    $n = 0
+    foreach ($c in $real) {
+        $n++
+        $cmdText = [string]$c
+        $firstLine = ($cmdText -split "`r?`n")[0]
+        $firstLine = $firstLine -replace "'", "''"
+        if ($firstLine.Length -gt 120) { $firstLine = $firstLine.Substring(0, 120) + "..." }
+        [void]$lines.Add("Write-Output '--- [$n/$($real.Count)] $firstLine ---'")
+        [void]$lines.Add([string]$c)
+    }
+    $procResult = Invoke-GemmaToolProcess -Command ($lines -join [Environment]::NewLine) -TimeoutSeconds $TimeoutSeconds
+    $output = [string]$procResult.output
+    if ([bool]$procResult.timed_out) { $output += [Environment]::NewLine + "[run_commands: killed after $([int]$TimeoutSeconds)s - the batch shares one timeout]" }
+    if ([bool]$procResult.cancelled) { $output += [Environment]::NewLine + '[run_commands: cancelled by Ctrl+C, the batch was killed]' }
+    $finalCwd = [string]$procResult.final_cwd
+    if (-not [string]::IsNullOrWhiteSpace($finalCwd) -and $finalCwd -ne (Get-Location).ProviderPath) {
+        try { if (Test-Path -LiteralPath $finalCwd -PathType Container) { Set-Location -LiteralPath $finalCwd } } catch { }
+    }
+    return @{ approved = $true; output = $output; exit_code = $procResult.exit_code; commands_run = $real.Count; current_location = (Get-Location).Path }
 }
 
 # ==============================================================================
@@ -5008,6 +5096,11 @@ public static class GemmaNativeWindowsDpi {
             parameters = @{ type = "object"; properties = @{ steps = @{ type = "string"; description = "The whole plan as text, one step per line." } }; required = @("steps") }
         },
         @{
+            name = "read_files"
+            description = "Read several text files in one round-trip (read-only, auto-approved). Cheaper than several read_file calls when you already know the paths. Each file gets its own section; oversized files are elided and can be re-read individually."
+            parameters = @{ type = "object"; properties = @{ paths = @{ type = "string"; description = "File paths to read: one per line, or comma separated." }; start_line = @{ type = "integer"; description = "First line to return for every file (default 1)." }; line_count = @{ type = "integer"; description = "Lines per file (default 400)." } }; required = @("paths") }
+        },
+        @{
             name = "list_dir"
             description = "List one directory level: subdirectories with a trailing slash, files with size and modified time. Read-only and auto-approved; use glob for recursive pattern search."
             parameters = @{ type = "object"; properties = @{ path = @{ type = "string"; description = "Directory to list (default: current directory)." }; max_entries = @{ type = "integer"; description = "Maximum entries to return (default 200)." } } }
@@ -5026,6 +5119,11 @@ public static class GemmaNativeWindowsDpi {
             name = "run_powershell"
             description = "Run commands in the user's local Windows PowerShell session for real machine inspection and tasks. Permission mode is controlled by .ask (confirmation, default Yes) and .autopilot (execute without confirmation). Use PowerShell syntax, never Bash. Continue using tool results to complete multi-step tasks; do not claim a task is blocked merely because local inspection is needed. EFFICIENCY RULES: one command must fully answer the current question - combine related inspections with ';' into a single command (e.g. Get-Item -LiteralPath 'X' | Format-List *; Get-ChildItem -LiteralPath 'X' | Select-Object -First 50 Name,Length,LastWriteTime) instead of issuing several sequential commands for the same goal. Never re-run a command whose output is already in context. Prefer one thorough command over many small probes. Each call runs in a FRESH child PowerShell process: chain steps with ';' inside one command instead of relying on cd, variables or functions from a previous call, and expect long-running commands to be killed when they exceed the tool timeout."
             parameters = @{ type = "object"; properties = @{ command = @{ type = "string"; description = "PowerShell command to execute on the Windows host." } }; required = @("command") }
+        },
+        @{
+            name = "run_commands"
+            description = "Run several independent PowerShell commands in one call (one approval, one child process, one timeout). Use when you already know the separate probes you need, e.g. version checks for three tools. Output is sectioned per command; a failure in one does not stop the others. Prefer this or one combined command over many run_powershell calls."
+            parameters = @{ type = "object"; properties = @{ commands = @{ type = "string"; description = "Commands to run in order: one per line. Each line is a separate command; use run_powershell for multi-line scripts." }; timeout_seconds = @{ type = "integer"; description = "Whole-batch timeout; defaults to the tool timeout." } }; required = @("commands") }
         },
         @{
             name = "quick_web"
@@ -5705,6 +5803,20 @@ public static class GemmaNativeWindowsDpi {
                         "update_plan" {
                             $toolResult = Invoke-GemmaPlanTool -Steps ([string]$call.args.steps)
                         }
+                        "read_files" {
+                            $rfsStart = 1
+                            $rfsCount = 0
+                            try { if ($null -ne $call.args.start_line) { $rfsStart = [int]$call.args.start_line } } catch { }
+                            try { if ($null -ne $call.args.line_count) { $rfsCount = [int]$call.args.line_count } } catch { }
+                            $rfsPaths = @()
+                            try {
+                                $rfsRaw = [string]$call.args.paths
+                                if (-not [string]::IsNullOrWhiteSpace($rfsRaw)) {
+                                    $rfsPaths = @($rfsRaw -split "[,;`r`n]" | ForEach-Object { $_.Trim().Trim('"').Trim("'") } | Where-Object { $_ })
+                                }
+                            } catch { $rfsPaths = @() }
+                            $toolResult = Invoke-GemmaReadFilesTool -Paths $rfsPaths -StartLine $rfsStart -LineCount $rfsCount
+                        }
                         "list_dir" {
                             $ldMax = 200
                             try { if ($null -ne $call.args.max_entries) { $ldMax = [int]$call.args.max_entries } } catch { }
@@ -5717,6 +5829,18 @@ public static class GemmaNativeWindowsDpi {
                         }
                         "glob" {
                             $toolResult = Invoke-GemmaGlobTool -Pattern ([string]$call.args.pattern) -Path ([string]$call.args.path)
+                        }
+                        "run_commands" {
+                            $rcCommands = @()
+                            try {
+                                $rcRaw = [string]$call.args.commands
+                                if (-not [string]::IsNullOrWhiteSpace($rcRaw)) {
+                                    $rcCommands = @($rcRaw -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+                                }
+                            } catch { $rcCommands = @() }
+                            $rcTimeout = 0
+                            try { if ($null -ne $call.args.timeout_seconds) { $rcTimeout = [int]$call.args.timeout_seconds } } catch { }
+                            $toolResult = Invoke-GemmaRunCommandsTool -Commands $rcCommands -TimeoutSeconds $rcTimeout
                         }
                         "run_powershell" {
                             $toolResult = Invoke-GemmaPowerShellTool -Command ([string]$call.args.command)
