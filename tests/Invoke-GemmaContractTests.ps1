@@ -127,6 +127,28 @@ $kindsAllowed = @('read', 'write', 'net', 'screen', 'exec')
 $badKinds = @($kinds | Where-Object { $kindsAllowed -notcontains $_ })
 Check -Name "tool kinds are from the known set" -Ok ($badKinds.Count -eq 0) -Detail ("bad kinds: " + ($badKinds -join ', '))
 
+# Dispatch order is a documented invariant: policy, then the repeat guard, then the
+# unknown-tool and missing-argument branches, then the handler switch. Measured on
+# the window immediately before the handler switch, because the same strings appear
+# elsewhere (other modules, declarations).
+$switchIdx = $text.IndexOf('switch ($toolName)')
+$orderOk = $false
+$orderDetail = 'handler switch not found'
+if ($switchIdx -gt 0) {
+    $windowStart = [Math]::Max(0, $switchIdx - 9000)
+    $window = $text.Substring($windowStart, $switchIdx - $windowStart)
+    $orderMarks = @('Test-GemmaToolPolicy', 'GemmaToolSignatures[', 'Unknown tool', 'is missing required argument')
+    $orderPositions = @()
+    foreach ($om in $orderMarks) { $orderPositions += $window.LastIndexOf($om) }
+    $orderOk = $true
+    $orderDetail = 'positions ' + ($orderPositions -join ',')
+    foreach ($op in $orderPositions) { if ($op -lt 0) { $orderOk = $false } }
+    for ($oi = 1; $oi -lt $orderPositions.Count; $oi++) {
+        if ($orderPositions[$oi] -le $orderPositions[$oi - 1]) { $orderOk = $false }
+    }
+}
+Check -Name "dispatch runs policy, repeat guard, unknown, missing args, handler in order" -Ok $orderOk -Detail $orderDetail
+
 # ---------------------------------------------------------------- 2. invocation surface
 $cmdsStart = $text.IndexOf('$script:GemCommands = @(')
 $cmds = @()

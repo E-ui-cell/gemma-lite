@@ -257,6 +257,42 @@ while ($true) {
         continue
     }
 
+    if ($trimmedInput -eq ".debug" -or $trimmedInput.StartsWith(".debug ")) {
+        $debugArg = $trimmedInput.Substring(6).Trim().ToLowerInvariant()
+        if (-not $debugArg -or $debugArg -eq 'status') {
+            Write-Host "`n[Diagnostics]" -ForegroundColor DarkCyan
+            Write-Host ("  trace          : {0}  (`$MIRA_TRACE, provider timing)" -f $(if ([bool]$MIRA_TRACE) { 'on' } else { 'off' })) -ForegroundColor Gray
+            Write-Host ("  history checks : {0}  (`$MIRA_DEBUG_HISTORY, transcript invariants per request)" -f $(if ([bool]$MIRA_DEBUG_HISTORY) { 'on' } else { 'off' })) -ForegroundColor Gray
+            Write-Host ("  tool transcript: {0}  (`$MIRA_TOOL_VERBOSE)" -f [string]$MIRA_TOOL_VERBOSE) -ForegroundColor Gray
+            Write-Host ("  injection scan : {0}  (`$MIRA_INJECTION_WARN)" -f $(if ([bool]$MIRA_INJECTION_WARN) { 'on' } else { 'off' })) -ForegroundColor Gray
+            continue
+        }
+        switch ($debugArg) {
+            'on' {
+                $MIRA_TRACE = $true
+                $MIRA_DEBUG_HISTORY = $true
+                Write-Host "`n[Diagnostics on: trace + history checks]" -ForegroundColor Green
+            }
+            'off' {
+                $MIRA_TRACE = $false
+                $MIRA_DEBUG_HISTORY = $false
+                Write-Host "`n[Diagnostics off]" -ForegroundColor Green
+            }
+            'trace' {
+                $MIRA_TRACE = -not [bool]$MIRA_TRACE
+                Write-Host ("`n[trace: {0}]" -f $(if ([bool]$MIRA_TRACE) { 'on' } else { 'off' })) -ForegroundColor Green
+            }
+            'history' {
+                $MIRA_DEBUG_HISTORY = -not [bool]$MIRA_DEBUG_HISTORY
+                Write-Host ("`n[history checks: {0}]" -f $(if ([bool]$MIRA_DEBUG_HISTORY) { 'on' } else { 'off' })) -ForegroundColor Green
+            }
+            default {
+                Write-Host "`n[Usage: .debug on|off|trace|history|status]" -ForegroundColor Yellow
+            }
+        }
+        continue
+    }
+
     if ($trimmedInput -eq ".stats") {
         if ($null -eq $script:GemmaTurnStats -or $script:GemmaTurnStats.Count -eq 0) {
             Write-Host "`n[No turns recorded yet in this session]" -ForegroundColor Yellow
