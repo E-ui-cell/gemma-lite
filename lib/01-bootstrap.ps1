@@ -28,6 +28,7 @@ if ($script:CommandMode) { $Prompt = $ExplainCommand }
 $script:JsonOutput = [bool]$Json
 $script:LastAnswer = ''
 $script:LastError = ''
+$script:LastFailureKind = ''
 $script:LastToolRounds = 0
 $script:LastStarted = Get-Date
 $script:LastExitCode = 0

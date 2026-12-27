@@ -19,8 +19,46 @@ function Get-GemmaFailureHint {
     if ($m -match '\b429\b|RESOURCE_EXHAUSTED|quota') { return "Rate limit or quota hit. Wait, lower .effort, or switch model with .model." }
     if ($m -match '\b5[0-9][0-9]\b|INTERNAL|UNAVAILABLE|overloaded') { return "Provider-side failure. Retry once; if it repeats, switch provider or model." }
     if ($m -match 'name or service not known|NAME_NOT_RESOLVED|could not resolve|No such host|proxy') { return "DNS/connectivity problem. Check the network or proxy settings, then retry." }
-    if ($m -match 'stream = false|does not support streaming') { return "This model or endpoint rejects streaming. Turn it off with .sse off." }
+    if ($m -match 'stream = false|does not support streaming') { return "This model or endpoint rejects streaming. Turn it off with .sse off and retry." }
     return ''
+}
+
+# ENG-J3: one classification for every failure, so the same problem is called the
+# same thing whether it arrives from the streamer, the blocking path or a tool.
+function Get-GemmaFailureKind {
+    param([string]$Message)
+    if ([string]::IsNullOrWhiteSpace($Message)) { return 'unknown' }
+    $m = [string]$Message
+    if ($m -match 'GEMMA_CANCEL_REQUEST') { return 'cancelled' }
+    if ($m -match '^Stream timeout:') { return 'timeout' }
+    if ($m -match 'API key not valid|API_KEY_INVALID|invalid api key|credential') { return 'auth_config' }
+    if ($m -match '\b(401|403)\b|PERMISSION_DENIED|UNAUTHENTICATED') { return 'auth' }
+    if ($m -match '\b(404)\b|NOT_FOUND|is not found for API version') { return 'model_not_found' }
+    if ($m -match '\b429\b|RESOURCE_EXHAUSTED|quota') { return 'rate_limit' }
+    if ($m -match '\b5[0-9][0-9]\b|INTERNAL|UNAVAILABLE|overloaded') { return 'provider' }
+    if ($m -match 'name or service not known|NAME_NOT_RESOLVED|could not resolve|No such host|proxy') { return 'network' }
+    if ($m -match '(?i)context|token limit|too long|maximum.{0,10}tokens') { return 'context' }
+    if ($m -match 'stream = false|does not support streaming') { return 'no_streaming' }
+    return 'unknown'
+}
+
+# Print a failure once, labelled and with the matching hint. Returns the kind so
+# callers (the -Json contract) can report it as data too.
+function Write-GemmaFailure {
+    param([string]$Message, [string]$Label = 'Failure', [string]$Prefix = '')
+    $kind = Get-GemmaFailureKind -Message ([string]$Message)
+    $script:LastFailureKind = $kind
+    $colour = 'Red'
+    if ($kind -eq 'rate_limit' -or $kind -eq 'provider' -or $kind -eq 'timeout' -or $kind -eq 'cancelled') { $colour = 'Yellow' }
+    elseif ($kind -eq 'network' -or $kind -eq 'no_streaming') { $colour = 'DarkYellow' }
+    $head = '[' + $Label
+    if ($kind -ne 'unknown') { $head += ':' + $kind }
+    $head += ']'
+    if ($Prefix) { Write-Host $Prefix -NoNewline }
+    Write-Host ($head + ' ' + [string]$Message) -ForegroundColor $colour
+    $hint = Get-GemmaFailureHint -Message ([string]$Message)
+    if ($hint) { Write-Host ('[Hint] ' + $hint) -ForegroundColor DarkYellow }
+    return $kind
 }
 
 # ==============================================================================

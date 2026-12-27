@@ -1083,9 +1083,7 @@ public static class GemmaNativeWindowsDpi {
                     break
                 }
                 $streamFallback = $true
-                Write-Host "[SSE] Streaming failed: $($_.Exception.Message)" -ForegroundColor Yellow
-                $streamHint = Get-GemmaFailureHint -Message ([string]$_.Exception.Message)
-                if ($streamHint) { Write-Host "[SSE] $streamHint" -ForegroundColor DarkYellow }
+                [void](Write-GemmaFailure -Message ([string]$_.Exception.Message) -Label 'SSE')
                 if (Test-GemmaSseFallbackEligible -ErrorRecord $_) {
                     Write-Host "[SSE] Falling back to blocking (stream = false) request..." -ForegroundColor Yellow
                     try {
@@ -1436,8 +1434,11 @@ public static class GemmaNativeWindowsDpi {
                             $toolResult = @{ error = "Tool '$toolName' is missing required argument(s): " + ($gMissing -join ', ') }
                         } else {
 
+                    # ENG-J3: a handler that throws is a tool error reported back to
+                    # the model, not an API failure that kills the turn.
+                    try {
                     switch ($toolName) {
-                        "write_file" {
+                        "get_current_datetime" {
                             $wfAppend = $false
                             try { if ($null -ne $call.args.append) { $wfAppend = [bool]$call.args.append } } catch { }
                             $toolResult = Invoke-GemmaWriteFileTool -Path ([string]$call.args.path) -Content ([string]$call.args.content) -Append $wfAppend
@@ -1588,6 +1589,13 @@ public static class GemmaNativeWindowsDpi {
                                 error = "Tool '$toolName' has no handler."
                             }
                         }
+                    }
+                    } catch {
+                        $gdToolCrash = [string]$_.Exception.Message
+                        if ([string]::IsNullOrWhiteSpace($gdToolCrash)) { $gdToolCrash = 'unknown error' }
+                        $toolResult = @{ error = "Tool '$toolName' crashed: $gdToolCrash" }
+                        $script:LastFailureKind = 'tool'
+                        if ([bool]$MIRA_TRACE) { Write-Host ("[trace] tool crash in '" + $toolName + "': " + $gdToolCrash) -ForegroundColor DarkYellow }
                     }
                         }
                     }
@@ -1837,9 +1845,7 @@ public static class GemmaNativeWindowsDpi {
     catch {
         Rollback-MiraTurn -History $Contents -StartCount $turnStartCount
         $errMsg = $_.Exception.Message
-        Write-Host "`n[API Failure]: $errMsg" -ForegroundColor Red
-        $failureHint = Get-GemmaFailureHint -Message ([string]$errMsg)
-        if ($failureHint) { Write-Host "[Hint] $failureHint" -ForegroundColor Yellow }
+        [void](Write-GemmaFailure -Message ([string]$errMsg) -Label 'API Failure' -Prefix "`n")
         $script:LastError = [string]$errMsg
         $script:LastExitCode = 1
         if ($script:OneShot) { $script:OneShotCompleted = $true }
@@ -1855,6 +1861,7 @@ if ($script:OneShot) {
             exit_code   = [int]$script:LastExitCode
             answer      = [string]$script:LastAnswer
             error       = $(if ($script:LastError) { [string]$script:LastError } else { $null })
+            error_kind  = $(if ($script:LastFailureKind) { [string]$script:LastFailureKind } else { $null })
             mode        = $(if ($script:CommandMode) { 'command' } else { 'prompt' })
             model       = [string]$script:MODEL
             provider    = [string]$script:Provider
