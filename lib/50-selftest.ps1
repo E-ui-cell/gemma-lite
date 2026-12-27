@@ -196,6 +196,26 @@ function Invoke-GemmaSelfTest {
         Test-One -Name 'wire serialisation runs' -Ok $false -Detail $_.Exception.Message
     }
 
+    # ---- 8b. tool profile keeps the belt non-empty and the prefix honest
+    try {
+        $probeDecls = @(
+            @{ name = 'read_file' },
+            @{ name = 'run_powershell' },
+            @{ name = 'quick_web' },
+            @{ name = 'get_skill' }
+        )
+        $fullSet = @(Select-GemmaToolDeclarations -Declarations $probeDecls -Profile 'full')
+        $coreSet = @(Select-GemmaToolDeclarations -Declarations $probeDecls -Profile 'core')
+        Test-One -Name 'tool profile full declares everything' -Ok ($fullSet.Count -eq 4) -Detail ('got ' + $fullSet.Count)
+        Test-One -Name 'tool profile core drops the long tail' -Ok ($coreSet.Count -eq 2) -Detail ('got ' + $coreSet.Count)
+        $coreNames = @($coreSet | ForEach-Object { [string]$_.name })
+        Test-One -Name 'tool profile core keeps run_powershell' -Ok ($coreNames -contains 'run_powershell')
+        $straySet = @(Select-GemmaToolDeclarations -Declarations @(@{ name = 'not_a_tool' }) -Profile 'core')
+        Test-One -Name 'tool profile core never empties the belt' -Ok ($straySet.Count -eq 1) -Detail ('got ' + $straySet.Count)
+    } catch {
+        Test-One -Name 'tool profile selection runs' -Ok $false -Detail $_.Exception.Message
+    }
+
     # ---- 9. tool registry and policy wiring
     try {
         $specCount = $script:GemmaToolSpec.Count

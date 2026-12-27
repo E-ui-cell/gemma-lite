@@ -158,6 +158,38 @@ function Test-GemmaProtectedPath {
     return $false
 }
 
+function Select-GemmaToolDeclarations {
+    # Tool declarations are a fixed prefix: every turn pays for all of them whether the
+    # task needs them or not (~10 KB on a cold 'hi'). 'core' keeps the tools a typical
+    # session actually reaches for and drops the long tail; the registry, dispatch and
+    # policy are untouched, so a tool omitted here is simply not offered this run.
+    param(
+        [Parameter(Mandatory = $true)][object[]]$Declarations,
+        [string]$Profile = 'full'
+    )
+    if ([string]$Profile -ne 'core') { return @($Declarations) }
+    $core = @(
+        'get_current_datetime'
+        'read_file'
+        'grep'
+        'glob'
+        'run_powershell'
+        'write_file'
+        'edit_file'
+        'update_plan'
+        'screenshot'
+    )
+    $kept = New-Object System.Collections.Generic.List[object]
+    foreach ($decl in @($Declarations)) {
+        if ($null -eq $decl) { continue }
+        if ($core -contains [string]$decl.name) { [void]$kept.Add($decl) }
+    }
+    # Never hand the model an empty toolbelt: if the profile matched nothing (a
+    # renamed tool, a future refactor), send the full set rather than break the turn.
+    if ($kept.Count -eq 0) { return @($Declarations) }
+    return @($kept.ToArray())
+}
+
 function Get-GemmaToolKind {
     param([string]$ToolName)
     if ([string]::IsNullOrWhiteSpace($ToolName)) { return '' }

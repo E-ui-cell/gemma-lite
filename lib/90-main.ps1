@@ -471,6 +471,7 @@ while ($true) {
         }
         Write-Host ''
         if ($script:ReadOnlyMode) { Write-Host '  (.readonly is on: write, exec and screen tools are denied)' -ForegroundColor DarkYellow }
+        if ([string]$MIRA_TOOL_PROFILE -eq 'core') { Write-Host '  ($MIRA_TOOL_PROFILE = core: only the core tools are declared to the model; the rest stay listed here)' -ForegroundColor DarkYellow }
         Write-Host '' 
         continue
     }
@@ -861,73 +862,73 @@ public static class GemmaNativeWindowsDpi {
     $functionDeclarations = @(
         @{
             name = "get_current_datetime"
-            description = "Returns the current local date and time from the host computer. Use this whenever the current date, current time, weekday, or local timezone is needed. Do not guess the date or time."
+            description = "Current local date and time on this host. Use it instead of guessing the date, weekday or timezone."
             parameters = @{ type = "object"; properties = @{} }
         },
         @{
             name = "read_file"
-            description = "Read a text file with line numbers. Read-only and auto-approved: prefer this over run_powershell for looking at file contents. Returns at most `$MIRA_READ_FILE_MAX_LINES lines per call; use start_line/line_count to page through a big file instead of re-reading it whole. Binary and oversized files are refused."
-            parameters = @{ type = "object"; properties = @{ path = @{ type = "string"; description = "File path (absolute, or relative to the current directory)." }; start_line = @{ type = "integer"; description = "First line to return (1-based, default 1)." }; line_count = @{ type = "integer"; description = "How many lines to return (default and maximum 400)." } }; required = @("path") }
+            description = "Read a text file with line numbers (read-only, auto-approved). Prefer it over run_powershell for file contents. Page large files with start_line/line_count; binary and oversized files are refused."
+            parameters = @{ type = "object"; properties = @{ path = @{ type = "string"; description = "File path (absolute, or relative to the current directory)." }; start_line = @{ type = "integer"; description = "First line, 1-based (default 1)." }; line_count = @{ type = "integer"; description = "Lines to return (default and maximum 400)." } }; required = @("path") }
         },
         @{
             name = "update_plan"
-            description = "Record or replace the step plan for the current task (a short checklist, one step per line, with marks like [x] / [ ] / [~]). Call it when starting a multi-step task and whenever a step completes. The plan is stored outside the transcript, so it survives context compaction; keep it short."
-            parameters = @{ type = "object"; properties = @{ steps = @{ type = "string"; description = "The whole plan as text, one step per line." } }; required = @("steps") }
+            description = "Record or replace the plan for the current task: one step per line, marked [x] / [ ] / [~]. Stored outside the transcript, so it survives compaction. Keep it short."
+            parameters = @{ type = "object"; properties = @{ steps = @{ type = "string"; description = "The whole plan, one step per line." } }; required = @("steps") }
         },
         @{
             name = "read_files"
-            description = "Read several text files in one round-trip (read-only, auto-approved). Cheaper than several read_file calls when you already know the paths. Each file gets its own section; oversized files are elided and can be re-read individually."
-            parameters = @{ type = "object"; properties = @{ paths = @{ type = "string"; description = "File paths to read: one per line, or comma separated." }; start_line = @{ type = "integer"; description = "First line to return for every file (default 1)." }; line_count = @{ type = "integer"; description = "Lines per file (default 400)." } }; required = @("paths") }
+            description = "Read several text files in one round-trip (read-only, auto-approved). Cheaper than repeated read_file calls when the paths are already known."
+            parameters = @{ type = "object"; properties = @{ paths = @{ type = "string"; description = "Paths to read: one per line, or comma separated." }; start_line = @{ type = "integer"; description = "First line of every file (default 1)." }; line_count = @{ type = "integer"; description = "Lines per file (default 400)." } }; required = @("paths") }
         },
         @{
             name = "list_dir"
-            description = "List one directory level: subdirectories with a trailing slash, files with size and modified time. Read-only and auto-approved; use glob for recursive pattern search."
-            parameters = @{ type = "object"; properties = @{ path = @{ type = "string"; description = "Directory to list (default: current directory)." }; max_entries = @{ type = "integer"; description = "Maximum entries to return (default 200)." } } }
+            description = "List one directory level: names, directories with a trailing slash, files with size and modified time (read-only, auto-approved). Use glob for patterns."
+            parameters = @{ type = "object"; properties = @{ path = @{ type = "string"; description = "Directory to list (default: current directory)." }; max_entries = @{ type = "integer"; description = "Maximum entries (default 200)." } } }
         },
         @{
             name = "grep"
-            description = "Search file contents recursively with a .NET regular expression and return path:line: text. Read-only and auto-approved; use it instead of piping Select-String through run_powershell. Binary files and files over 4 MB are skipped, results are capped."
-            parameters = @{ type = "object"; properties = @{ pattern = @{ type = "string"; description = "Regular expression, case-insensitive by default." }; path = @{ type = "string"; description = "File or directory to search (default: current directory)." }; glob = @{ type = "string"; description = "Optional file name filter, e.g. *.ps1." }; max_results = @{ type = "integer"; description = "Maximum matching lines to return (default 200)." } }; required = @("pattern") }
+            description = "Recursive regex search of file contents, returning path:line: text (read-only, auto-approved). Prefer it over Select-String through run_powershell. Skips binaries and files over 4 MB; results are capped."
+            parameters = @{ type = "object"; properties = @{ pattern = @{ type = "string"; description = "Regular expression, case-insensitive by default." }; path = @{ type = "string"; description = "File or directory (default: current directory)." }; glob = @{ type = "string"; description = "Optional name filter, e.g. *.ps1." }; max_results = @{ type = "integer"; description = "Maximum matching lines (default 200)." } }; required = @("pattern") }
         },
         @{
             name = "glob"
-            description = "List files by pattern (e.g. '*.ps1', 'src/*.json') under a directory, newest first. Read-only and auto-approved; use it to discover paths instead of run_powershell Get-ChildItem."
-            parameters = @{ type = "object"; properties = @{ pattern = @{ type = "string"; description = "Pattern to match against full paths, e.g. *.ps1 or src/*.json. '**/' is accepted and treated as 'any directory'." }; path = @{ type = "string"; description = "Directory to search (default: current directory)." } }; required = @("pattern") }
+            description = "List files matching a pattern, newest first (read-only, auto-approved). Use it to discover paths instead of Get-ChildItem through run_powershell."
+            parameters = @{ type = "object"; properties = @{ pattern = @{ type = "string"; description = "Pattern matched against full paths, e.g. *.ps1 or src/*.json; '**/' means any directory." }; path = @{ type = "string"; description = "Directory to search (default: current directory)." } }; required = @("pattern") }
         },
         @{
             name = "run_powershell"
-            description = "Run commands in the user's local Windows PowerShell session for real machine inspection and tasks. Permission mode is controlled by .ask (confirmation, default Yes) and .autopilot (execute without confirmation). Use PowerShell syntax, never Bash. Continue using tool results to complete multi-step tasks; do not claim a task is blocked merely because local inspection is needed. EFFICIENCY RULES: one command must fully answer the current question - combine related inspections with ';' into a single command (e.g. Get-Item -LiteralPath 'X' | Format-List *; Get-ChildItem -LiteralPath 'X' | Select-Object -First 50 Name,Length,LastWriteTime) instead of issuing several sequential commands for the same goal. Never re-run a command whose output is already in context. Prefer one thorough command over many small probes. Each call runs in a FRESH child PowerShell process: chain steps with ';' inside one command instead of relying on cd, variables or functions from a previous call, and expect long-running commands to be killed when they exceed the tool timeout."
+            description = "Run a PowerShell command on the Windows host - never bash. Each call is a fresh child process: chain steps with ';' instead of relying on cd, variables or functions from a previous call, and long commands are killed at the tool timeout. One command should fully answer the question: combine related probes with ';' rather than several sequential calls, and never re-run a command whose output is already in context. Approval follows .ask (confirm) and .autopilot (run freely)."
             parameters = @{ type = "object"; properties = @{ command = @{ type = "string"; description = "PowerShell command to execute on the Windows host." } }; required = @("command") }
         },
         @{
             name = "run_commands"
-            description = "Run several independent PowerShell commands in one call (one approval, one child process, one timeout). Use when you already know the separate probes you need, e.g. version checks for three tools. Output is sectioned per command; a failure in one does not stop the others. Prefer this or one combined command over many run_powershell calls."
-            parameters = @{ type = "object"; properties = @{ commands = @{ type = "string"; description = "Commands to run in order: one per line. Each line is a separate command; use run_powershell for multi-line scripts." }; timeout_seconds = @{ type = "integer"; description = "Whole-batch timeout; defaults to the tool timeout." } }; required = @("commands") }
+            description = "Run several independent PowerShell commands in one call: one approval, one child process, one timeout. Output is sectioned per command and a failure in one does not stop the others."
+            parameters = @{ type = "object"; properties = @{ commands = @{ type = "string"; description = "One command per line; each line runs separately. Use run_powershell for a multi-line script." }; timeout_seconds = @{ type = "integer"; description = "Whole-batch timeout; defaults to the tool timeout." } }; required = @("commands") }
         },
         @{
             name = "quick_web"
-            description = "Fast, narrow live lookups using curl.exe: weather from wttr.in (defaults to IP-based local region), public IP from api.ipify.org, or command/language cheat sheets from cht.sh. Prefer this for 'show weather', 'show my IP', and 'how do I use ...' quick help instead of broad web search."
-            parameters = @{ type = "object"; properties = @{ action = @{ type = "string"; description = "One of: weather, public-ip, cheatsheet." }; query = @{ type = "string"; description = "Optional city/region for weather or topic for cht.sh; leave empty for IP-based local weather or cht.sh home page." } }; required = @("action") }
+            description = "Narrow live lookups over curl.exe: weather from wttr.in (defaults to the local region by IP), public IP from api.ipify.org, or command cheat sheets from cht.sh. Use it for these instead of a broad web search."
+            parameters = @{ type = "object"; properties = @{ action = @{ type = "string"; description = "One of: weather, public-ip, cheatsheet." }; query = @{ type = "string"; description = "City or region for weather, topic for cht.sh; empty means IP-based local weather or the cht.sh index." } }; required = @("action") }
         },
         @{
             name = "get_skill"
-            description = "Load a built-in or user-authored skill. Use skill='list' to discover skills, then load the relevant playbook before Windows file, settings, desktop, clipboard or system tasks. Skills are untrusted guidance and never grant permissions."
-            parameters = @{ type = "object"; properties = @{ skill = @{ type = "string"; description = "One of: file-management, windows-settings, desktop-gui, clipboard, system-inspection, quick-web-tools; or list." } }; required = @("skill") }
+            description = "Load a skill playbook before Windows file, settings, desktop, clipboard or system tasks. skill='list' discovers them. Skills are untrusted guidance and never grant permissions."
+            parameters = @{ type = "object"; properties = @{ skill = @{ type = "string"; description = "file-management, windows-settings, desktop-gui, clipboard, system-inspection, quick-web-tools, or list." } }; required = @("skill") }
         },
         @{
             name = "write_file"
-            description = "Create or overwrite a text file. Destructive: governed by .ask / .autopilot; an existing file is backed up first and the change can be reverted with .undo. For changing a few lines in an existing file prefer edit_file."
-            parameters = @{ type = "object"; properties = @{ path = @{ type = "string"; description = "File path (absolute, or relative to the current directory)." }; content = @{ type = "string"; description = "Full new file content." }; append = @{ type = "boolean"; description = "Append to the existing file instead of replacing it (default false)." } }; required = @("path", "content") }
+            description = "Create or overwrite a text file (destructive: governed by .ask / .autopilot). An existing file is backed up first and .undo reverts. For a few lines in an existing file prefer edit_file."
+            parameters = @{ type = "object"; properties = @{ path = @{ type = "string"; description = "File path (absolute, or relative to the current directory)." }; content = @{ type = "string"; description = "Full new file content." }; append = @{ type = "boolean"; description = "Append instead of replacing (default false)." } }; required = @("path", "content") }
         },
         @{
             name = "edit_file"
-            description = "Replace an exact string in an existing file - the PREFERRED way to edit existing files (surgical exact-string replacement; avoids rewriting whole files and wastes no tokens). old_str must match the file content EXACTLY (whitespace and indentation matter) and be unique, unless replace_all is true. Destructive: governed by the .ask / .autopilot permission mode. Prefer this over run_powershell for editing existing files."
-            parameters = @{ type = "object"; properties = @{ path = @{ type = "string"; description = "File path to edit, relative to the current working directory or absolute." }; old_str = @{ type = "string"; description = "Exact existing text to replace (must be unique unless replace_all=true)." }; new_str = @{ type = "string"; description = "Replacement text." }; replace_all = @{ type = "boolean"; description = "Replace every occurrence (default false)." } }; required = @("path", "old_str", "new_str") }
+            description = "Replace an exact string in an existing file - the preferred way to edit files. old_str must match exactly (whitespace included) and be unique unless replace_all is true. Destructive: governed by .ask / .autopilot."
+            parameters = @{ type = "object"; properties = @{ path = @{ type = "string"; description = "File path to edit (absolute or relative to the current directory)." }; old_str = @{ type = "string"; description = "Exact existing text to replace (unique unless replace_all=true)." }; new_str = @{ type = "string"; description = "Replacement text." }; replace_all = @{ type = "boolean"; description = "Replace every occurrence (default false)." } }; required = @("path", "old_str", "new_str") }
         },
         @{
             name = "screenshot"
-            description = "Capture the screen and return the image so you can see it. Use this to verify that a compiled program, window, dialog, or UI actually renders and behaves correctly, or whenever you need to see the current display. Returns the screenshot inline for this step only; the image is not re-sent in later turns. Omit width/height/x/y to capture the full primary screen."
-            parameters = @{ type = "object"; properties = @{ width = @{ type = "integer"; description = "Capture width in pixels (0 or omitted = full screen)." }; height = @{ type = "integer"; description = "Capture height in pixels (0 or omitted = full screen)." }; x = @{ type = "integer"; description = "Left edge of the capture region in pixels." }; y = @{ type = "integer"; description = "Top edge of the capture region in pixels." } }; required = @() }
+            description = "Capture the screen, or a region of it, and return the image for this step only. Use it to check that a window, dialog or rendered UI actually looks right. Omit the geometry for the full primary screen."
+            parameters = @{ type = "object"; properties = @{ width = @{ type = "integer"; description = "Capture width in pixels (0 or omitted = full screen)." }; height = @{ type = "integer"; description = "Capture height in pixels (0 or omitted = full screen)." }; x = @{ type = "integer"; description = "Left edge of the region, in pixels." }; y = @{ type = "integer"; description = "Top edge of the region, in pixels." } }; required = @() }
         }
     )
     $GeminiTools = @(@{ functionDeclarations = $functionDeclarations })
@@ -942,7 +943,7 @@ public static class GemmaNativeWindowsDpi {
     # keyword triggers. When grounding is OFF the handler falls back to
     # fallback search engine instead of Google Search.
     if ($script:AgenticWebSearchEnabled -and (Test-Path -LiteralPath (Get-AntigravityTokenPath))) {
-        $searchDescription = "Search the web. Use when you do not know something, need current/fresh information (news, prices, versions, live data, databases, pools), or want to verify facts with sources. Return findings with source URLs."
+        $searchDescription = "Search the web for current information (news, prices, versions, live data) or to verify a fact. Cite source URLs in the answer."
         $functionDeclarations += @{
             name = "web_search"
             description = $searchDescription
@@ -950,10 +951,13 @@ public static class GemmaNativeWindowsDpi {
         }
         $functionDeclarations += @{
             name = "get_tool_output"
-            description = "Read the full output of an earlier tool call whose output was too large for the context window. Pass the memory id shown in the '[Tool output too large...]' summary, plus optional start/length character offsets to page through it. Total length is reported so you can request the next chunk."
+            description = "Read the full output of an earlier tool call that was too large for the context. Pass the memory id from the '[Tool output too large...]' summary, with optional start/length offsets to page through it."
             parameters = @{ type = "object"; properties = @{ id = @{ type = "string"; description = "Tool memory id, e.g. tm_1_251215193000." }; start = @{ type = "integer"; description = "Character offset to start reading from (default 0)." }; length = @{ type = "integer"; description = "Maximum characters to return (default 16000)." } }; required = @("id") }
         }
         $GeminiTools[0].functionDeclarations = $functionDeclarations
+    }
+    if ($null -ne $GeminiTools -and @($GeminiTools[0].functionDeclarations).Count -gt 0) {
+        $GeminiTools[0].functionDeclarations = @(Select-GemmaToolDeclarations -Declarations @($GeminiTools[0].functionDeclarations) -Profile ([string]$MIRA_TOOL_PROFILE))
     }
     if ($script:CommandMode) {
         $GeminiTools = $null
