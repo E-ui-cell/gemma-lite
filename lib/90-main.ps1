@@ -1074,8 +1074,19 @@ public static class GemmaNativeWindowsDpi {
             $dryTurns = @($Contents).Count
             # Count what the model is offered, not the transport's wrapper array:
             # the OpenAI-shaped payload nests every declaration under one entry.
+            # What is actually offered this turn, which under $MIRA_TOOL_PROFILE = 'core'
+            # is fewer than the registry: reporting the registry size would flatter the
+            # number and hide the knob's whole point.
             $dryTools = 0
-            try { $dryTools = [int]$script:GemmaToolSpec.Count } catch { $dryTools = 0 }
+            $dryToolsTotal = 0
+            try { $dryToolsTotal = [int]$script:GemmaToolSpec.Count } catch { $dryToolsTotal = 0 }
+            try {
+                if ($null -ne $GeminiTools -and @($GeminiTools).Count -gt 0) {
+                    $dryTools = @($GeminiTools[0].functionDeclarations).Count
+                } else {
+                    $dryTools = $dryToolsTotal
+                }
+            } catch { $dryTools = $dryToolsTotal }
             $dryImages = 0
             try {
                 foreach ($dt in @($Contents)) {
@@ -1087,7 +1098,9 @@ public static class GemmaNativeWindowsDpi {
             Write-Host ("  provider : {0}" -f [string]$script:Provider) -ForegroundColor Gray
             Write-Host ("  model    : {0}" -f [string]$script:MODEL) -ForegroundColor Gray
             Write-Host ("  transport: {0}" -f $(if ([bool]$script:EnableStreaming) { 'streaming' } else { 'blocking' })) -ForegroundColor Gray
-            Write-Host ("  turns    : {0}   inline images: {1}   tools declared: {2}" -f $dryTurns, $dryImages, $dryTools) -ForegroundColor Gray
+            $dryToolsLabel = [string]$dryTools
+            if ($dryToolsTotal -gt $dryTools) { $dryToolsLabel = ('{0} of {1} (profile {2})' -f $dryTools, $dryToolsTotal, [string]$MIRA_TOOL_PROFILE) }
+            Write-Host ("  turns    : {0}   inline images: {1}   tools declared: {2}" -f $dryTurns, $dryImages, $dryToolsLabel) -ForegroundColor Gray
             # Byte count, not char count: a non-ASCII prompt is wider on the wire than
             # in the string, and this line is about what the request costs.
             $dryWireBytes = [Text.Encoding]::UTF8.GetByteCount($jsonPayload)
