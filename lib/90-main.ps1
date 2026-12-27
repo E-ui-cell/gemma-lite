@@ -910,6 +910,18 @@ public static class GemmaNativeWindowsDpi {
         }
         $roundStartCount = $Contents.Count
 
+        # HIST-J1: with \$MIRA_DEBUG_HISTORY set, say exactly which invariant the
+        # transcript breaks instead of letting the provider reject it later.
+        if ([bool]$MIRA_DEBUG_HISTORY) {
+            try {
+                $historyProblems = @(Assert-GemmaHistory -History $Contents)
+                if ($historyProblems.Count -gt 0) {
+                    Write-Host ("[history] {0} invariant violation(s) before this request:" -f $historyProblems.Count) -ForegroundColor Yellow
+                    foreach ($hp in ($historyProblems | Select-Object -First 8)) { Write-Host ('  - ' + [string]$hp) -ForegroundColor DarkYellow }
+                }
+            } catch { }
+        }
+
         $payloadObj = Build-GeminiPayload `
             -SystemInstruction $SystemInstruction `
             -Contents $Contents `

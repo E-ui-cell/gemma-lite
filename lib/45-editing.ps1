@@ -146,6 +146,61 @@ function Invoke-GemmaEditFileTool {
 # valid. Any functionResponse without a matching functionCall in the repaired
 # range is dropped; any functionCall without a response gets a CANCELLED stub.
 # Adapted from Repair-AgentMessages in coding-shit\lib\Agent.ps1.
+# HIST-J1 (diagnostic half): the transcript is still Gemini-shaped at rest, but
+# these are the invariants it is supposed to hold. Checking them beats guessing
+# when a turn goes incoherent: a violation names the turn index and the rule.
+function Assert-GemmaHistory {
+    param($History)
+    $problems = New-Object System.Collections.Generic.List[string]
+    $turns = @($History)
+    if ($turns.Count -eq 0) { return @() }
+
+    for ($i = 0; $i -lt $turns.Count; $i++) {
+        $turn = $turns[$i]
+        if ($null -eq $turn) { [void]$problems.Add("turn $i is null"); continue }
+        $role = [string]$turn.role
+        if ([string]::IsNullOrWhiteSpace($role)) { [void]$problems.Add("turn $i has no role") }
+        $parts = @($turn.parts)
+        if ($parts.Count -eq 0) { [void]$problems.Add("turn $i ($role) has no parts"); continue }
+
+        $callIds = New-Object System.Collections.Generic.List[string]
+        $responseIds = New-Object System.Collections.Generic.List[string]
+        foreach ($part in $parts) {
+            if ($null -eq $part) { [void]$problems.Add("turn $i has a null part"); continue }
+            if ($null -ne $part.functionCall) {
+                $cid = [string]$part.functionCall.id
+                if ([string]::IsNullOrWhiteSpace($cid)) { [void]$problems.Add("turn $i has a functionCall without an id") }
+                else { [void]$callIds.Add($cid) }
+                if ([string]::IsNullOrWhiteSpace([string]$part.functionCall.name)) { [void]$problems.Add("turn $i has a functionCall without a name") }
+            }
+            if ($null -ne $part.functionResponse) {
+                $rid = [string]$part.functionResponse.id
+                if ([string]::IsNullOrWhiteSpace($rid)) { [void]$problems.Add("turn $i has a functionResponse without an id") }
+                else { [void]$responseIds.Add($rid) }
+            }
+        }
+        if ($responseIds.Count -gt 0) {
+            if ($i -eq 0) { [void]$problems.Add('turn 0 is a functionResponse with no call before it') }
+            elseif ([string]$turns[$i - 1].role -ne 'model') { [void]$problems.Add("turn $i has functionResponse(s) but turn " + ($i - 1) + ' is not a model turn') }
+        }
+        foreach ($cid in $callIds) {
+            $satisfied = $false
+            for ($j = $i + 1; $j -lt $turns.Count -and -not $satisfied; $j++) {
+                if ([string]$turns[$j].role -eq 'user') { break }
+                foreach ($p2 in @($turns[$j].parts)) {
+                    if ($null -ne $p2 -and $null -ne $p2.functionResponse -and [string]$p2.functionResponse.id -eq $cid) { $satisfied = $true; break }
+                }
+            }
+            if (-not $satisfied) { [void]$problems.Add("functionCall $cid in turn $i never gets a functionResponse before the next user turn") }
+        }
+    }
+
+    if ([string]$turns[0].role -ne 'user') { [void]$problems.Add('the transcript does not start with a user turn') }
+    $lastRole = [string]$turns[$turns.Count - 1].role
+    if ($lastRole -ne 'model') { [void]$problems.Add("the transcript ends with a '$lastRole' turn, not a model turn") }
+    return $problems.ToArray()
+}
+
 function Repair-GemmaMessages {
     param([System.Collections.ArrayList]$History, [int]$FromIndex = 0)
     if ($History.Count -le 0) { return 0 }
