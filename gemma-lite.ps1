@@ -386,6 +386,10 @@ function ConvertTo-GemmaNvidiaPayload {
     if (-not [string]::IsNullOrWhiteSpace($sysText)) { [void]$messages.Add(@{ role = 'system'; content = $sysText.Trim() }) }
 
     $callSeq = 0
+    # Call ids seen in the current assistant turn, in order. A functionResponse
+    # without its own id takes the next unused one, otherwise the payload carries
+    # an empty tool_call_id and the endpoint rejects the whole request.
+    $pendingCallIds = New-Object System.Collections.Generic.List[string]
     foreach ($turn in @($GeminiPayload.contents)) {
         if ($null -eq $turn) { continue }
         $texts = New-Object System.Collections.Generic.List[string]
@@ -407,6 +411,7 @@ function ConvertTo-GemmaNvidiaPayload {
                 $argsJson = '{}'
                 try { $aj = [string]($fc.args | ConvertTo-Json -Depth 30 -Compress); if (-not [string]::IsNullOrWhiteSpace($aj) -and $aj -ne 'null') { $argsJson = $aj } } catch {}
                 [void]$toolCalls.Add(@{ id = $callId; type = 'function'; function = @{ name = [string]$fc.name; arguments = $argsJson } })
+                [void]$pendingCallIds.Add($callId)
                 continue
             }
             if ($null -ne $part.functionResponse) {
@@ -414,7 +419,22 @@ function ConvertTo-GemmaNvidiaPayload {
                 $content = ''
                 try { $content = [string]($fr.response | ConvertTo-Json -Depth 30 -Compress) } catch { $content = [string]$fr.response }
                 if ($content -eq 'null') { $content = '{}' }
-                [void]$toolResponses.Add(@{ role = 'tool'; tool_call_id = [string]$fr.id; content = $content })
+                $responseCallId = [string]$fr.id
+                if ([string]::IsNullOrWhiteSpace($responseCallId) -and $pendingCallIds.Count -gt 0) {
+                    $responseCallId = $pendingCallIds[0]
+                    $pendingCallIds.RemoveAt(0)
+                } elseif ($pendingCallIds.Count -gt 0 -and $pendingCallIds.Contains($responseCallId)) {
+                    # Explicit id that we also tracked: keep the queue in sync so the
+                    # next id-less response still pairs with the right call.
+                    $pendingCallIds.Remove($responseCallId)
+                }
+                if ([string]::IsNullOrWhiteSpace($responseCallId)) {
+                    # Nothing to pair with: keep a non-empty id so the message is at
+                    # least well-formed, and let the model see the content.
+                    $responseCallId = 'call_' + $callSeq
+                    $callSeq++
+                }
+                [void]$toolResponses.Add(@{ role = 'tool'; tool_call_id = $responseCallId; content = $content })
             }
         }        if ([string]$turn.role -eq 'model') {
             $textContent = ($texts -join "`n")
