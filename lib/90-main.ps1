@@ -262,13 +262,19 @@ while ($true) {
             continue
         }
         Write-Host "`n[Efficiency]" -ForegroundColor DarkCyan
-        Write-Host ("  {0,4} {1,6} {2,8} {3,10} {4,6} {5,9} {6,8}" -f 'turn', 'rounds', 'prompt', 'completion', 'tools', 'tool KB', 'sec') -ForegroundColor DarkGray
-        $sumPrompt = 0; $sumCompletion = 0; $sumTool = 0; $sumSeconds = 0.0; $sumRounds = 0
+        Write-Host ("  {0,4} {1,6} {2,8} {3,10} {4,7} {5,6} {6,9} {7,8}" -f 'turn', 'rounds', 'prompt', 'completion', 'cached', 'tools', 'tool KB', 'sec') -ForegroundColor DarkGray
+        $sumPrompt = 0; $sumCompletion = 0; $sumTool = 0; $sumSeconds = 0.0; $sumRounds = 0; $sumCached = 0
         foreach ($st in $script:GemmaTurnStats) {
-            Write-Host ("  {0,4} {1,6} {2,8} {3,10} {4,6} {5,9:N1} {6,8:N1}" -f $st.Turn, $st.Rounds, $st.Prompt, $st.Completion, $st.ToolCalls, ($st.ToolBytes / 1KB), $st.Seconds) -ForegroundColor Gray
-            $sumPrompt += [int]$st.Prompt; $sumCompletion += [int]$st.Completion; $sumTool += [int]$st.ToolBytes; $sumSeconds += [double]$st.Seconds; $sumRounds += [int]$st.Rounds
+            $cachedVal = 0
+            try { if ($null -ne $st.Cached) { $cachedVal = [int]$st.Cached } } catch { $cachedVal = 0 }
+            Write-Host ("  {0,4} {1,6} {2,8} {3,10} {4,7} {5,6} {6,9:N1} {7,8:N1}" -f $st.Turn, $st.Rounds, $st.Prompt, $st.Completion, $cachedVal, $st.ToolCalls, ($st.ToolBytes / 1KB), $st.Seconds) -ForegroundColor Gray
+            $sumPrompt += [int]$st.Prompt; $sumCompletion += [int]$st.Completion; $sumTool += [int]$st.ToolBytes; $sumSeconds += [double]$st.Seconds; $sumRounds += [int]$st.Rounds; $sumCached += $cachedVal
         }
-        Write-Host ("  {0,4} {1,6} {2,8} {3,10}" -f 'tot', $sumRounds, $sumPrompt, $sumCompletion) -ForegroundColor Green
+        Write-Host ("  {0,4} {1,6} {2,8} {3,10} {4,7}" -f 'tot', $sumRounds, $sumPrompt, $sumCompletion, $sumCached) -ForegroundColor Green
+        if ($sumPrompt -gt 0) {
+            $hitRate = [Math]::Round((100.0 * $sumCached) / $sumPrompt, 1)
+            Write-Host ("  prompt cache: {0:N0} of {1:N0} prompt tokens served from cache ({2}%)" -f $sumCached, $sumPrompt, $hitRate) -ForegroundColor DarkGray
+        }
         $estTokens = [int]($sumTool / 4)
         Write-Host ("  tool output total: {0:N0} KB (~{1:N0} tokens), wall time {2:N1}s" -f ($sumTool / 1KB), $estTokens, $sumSeconds) -ForegroundColor DarkGray
         if ($sumPrompt -gt 0 -and $estTokens -gt 0) {
