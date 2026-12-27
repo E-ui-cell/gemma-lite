@@ -1302,6 +1302,10 @@ public static class GemmaNativeWindowsDpi {
                     Write-Host ''
                     Write-Host ('[SSE] ' + [string]$_.Exception.Message) -ForegroundColor Red
                     Write-Host '[SSE] answer text had already been rendered - the turn was not retried or re-sent; use .retry to send it again cleanly' -ForegroundColor DarkYellow
+                    # Keep the scripting contract honest: -Json must report why it failed,
+                    # not just that it did.
+                    $script:LastError = [string]$_.Exception.Message
+                    try { $script:LastFailureKind = [string](Get-GemmaFailureKind -Message ([string]$_.Exception.Message)) } catch { }
                     $script:LastExitCode = 1
                     $toolLoop = $false
                     break
