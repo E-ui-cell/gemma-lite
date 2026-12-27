@@ -1084,6 +1084,21 @@ public static class GemmaNativeWindowsDpi {
             Write-Host ("  transport: {0}" -f $(if ([bool]$script:EnableStreaming) { 'streaming' } else { 'blocking' })) -ForegroundColor Gray
             Write-Host ("  turns    : {0}   inline images: {1}   tools declared: {2}" -f $dryTurns, $dryImages, $dryTools) -ForegroundColor Gray
             Write-Host ("  payload  : {0:N1} KB" -f ($jsonPayload.Length / 1KB)) -ForegroundColor Gray
+            # Where the bytes actually go: a large fixed prefix is paid on every turn
+            # unless the provider caches it, so show the split rather than one number.
+            $drySystemLen = 0
+            $dryToolsLen = 0
+            try {
+                $drySys = $null
+                if ($null -ne $payloadObj.PSObject.Properties['systemInstruction']) { $drySys = $payloadObj.systemInstruction }
+                elseif ($null -ne $payloadObj.PSObject.Properties['messages'] -and @($payloadObj.messages).Count -gt 0) { $drySys = @($payloadObj.messages)[0] }
+                if ($null -ne $drySys) { $drySystemLen = ([string]($drySys | ConvertTo-Json -Depth 10 -Compress)).Length }
+            } catch { $drySystemLen = 0 }
+            try {
+                if ($null -ne $payloadObj.PSObject.Properties['tools']) { $dryToolsLen = ([string]($payloadObj.tools | ConvertTo-Json -Depth 20 -Compress)).Length }
+            } catch { $dryToolsLen = 0 }
+            $dryOtherLen = [Math]::Max(0, $jsonPayload.Length - $drySystemLen - $dryToolsLen)
+            Write-Host ("  split    : system {0:N1} KB | tools {1:N1} KB | conversation {2:N1} KB" -f ($drySystemLen / 1KB), ($dryToolsLen / 1KB), ($dryOtherLen / 1KB)) -ForegroundColor Gray
             $dryUrl = [string]$url
             Write-Host ("  endpoint : {0}" -f ($dryUrl -replace '([?&]key=)[^&]*', '$1<redacted>')) -ForegroundColor Gray
             $dryProblems = @()
