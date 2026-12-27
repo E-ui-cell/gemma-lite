@@ -1614,7 +1614,7 @@ function Invoke-GemmaWebSearch {
 $script:CurrentTurnAllowAll = $false
 
 # Tools that only inspect and therefore never need confirmation.
-$script:GemmaAutoApproveTools = @('get_current_datetime', 'get_tool_output', 'read_file', 'grep', 'glob')
+$script:GemmaAutoApproveTools = @('get_current_datetime', 'get_tool_output', 'read_file', 'grep', 'glob', 'list_dir')
 
 function Read-GemmaApprovalKey {
     param([string[]]$Valid = @('a','w','d'))
@@ -1886,6 +1886,38 @@ function Invoke-GemmaGrepTool {
         return @{ output = $sb.ToString(); matches = $hits.Count }
     } catch {
         return @{ error = "grep failed: $($_.Exception.Message)" }
+    }
+}
+
+function Invoke-GemmaListDirTool {
+    param([string]$Path = '.', [int]$MaxEntries = 200)
+    try {
+        $root = Resolve-GemmaToolPath -Path $(if ([string]::IsNullOrWhiteSpace($Path)) { '.' } else { $Path })
+        if (-not (Test-Path -LiteralPath $root)) { return @{ error = "Path not found: $root" } }
+        if (-not (Test-Path -LiteralPath $root -PathType Container)) { return @{ error = "Not a directory: $root (use read_file for file contents)" } }
+        if ($MaxEntries -le 0) { $MaxEntries = 200 }
+        if ($MaxEntries -gt [int]$MIRA_GLOB_MAX_RESULTS) { $MaxEntries = [int]$MIRA_GLOB_MAX_RESULTS }
+        $items = @(Get-ChildItem -LiteralPath $root -Force -ErrorAction SilentlyContinue |
+            Sort-Object @{ Expression = { -not $_.PSIsContainer } }, Name |
+            Select-Object -First ($MaxEntries + 1))
+        $truncated = $items.Count -gt $MaxEntries
+        if ($truncated) { $items = @($items | Select-Object -First $MaxEntries) }
+        if ($items.Count -eq 0) { return @{ output = "[$root is empty]"; count = 0 } }
+        $sb = New-Object System.Text.StringBuilder
+        foreach ($it in $items) {
+            if ($it.PSIsContainer) {
+                [void]$sb.AppendLine(('{0}/' -f $it.Name))
+            } elseif ($null -ne $it.Length) {
+                [void]$sb.AppendLine(('{0}  ({1} bytes, {2:yyyy-MM-dd HH:mm})' -f $it.Name, $it.Length, $it.LastWriteTime))
+            } else {
+                [void]$sb.AppendLine(('{0}' -f $it.Name))
+            }
+            if ($sb.Length -ge [int]$MIRA_FILE_TOOL_MAX_CHARS) { $truncated = $true; break }
+        }
+        [void]$sb.Append(("[{0} entr(ies) in {1}{2}]" -f $items.Count, $root, $(if ($truncated) { '; truncated' } else { '' })))
+        return @{ output = $sb.ToString(); count = $items.Count }
+    } catch {
+        return @{ error = "list_dir failed: $($_.Exception.Message)" }
     }
 }
 
@@ -4360,6 +4392,11 @@ while ($true) {
             parameters = @{ type = "object"; properties = @{ path = @{ type = "string"; description = "File path (absolute, or relative to the current directory)." }; start_line = @{ type = "integer"; description = "First line to return (1-based, default 1)." }; line_count = @{ type = "integer"; description = "How many lines to return (default and maximum 400)." } }; required = @("path") }
         },
         @{
+            name = "list_dir"
+            description = "List one directory level: subdirectories with a trailing slash, files with size and modified time. Read-only and auto-approved; use glob for recursive pattern search."
+            parameters = @{ type = "object"; properties = @{ path = @{ type = "string"; description = "Directory to list (default: current directory)." }; max_entries = @{ type = "integer"; description = "Maximum entries to return (default 200)." } } }
+        },
+        @{
             name = "grep"
             description = "Search file contents recursively with a .NET regular expression and return path:line: text. Read-only and auto-approved; use it instead of piping Select-String through run_powershell. Binary files and files over 4 MB are skipped, results are capped."
             parameters = @{ type = "object"; properties = @{ pattern = @{ type = "string"; description = "Regular expression, case-insensitive by default." }; path = @{ type = "string"; description = "File or directory to search (default: current directory)." }; glob = @{ type = "string"; description = "Optional file name filter, e.g. *.ps1." }; max_results = @{ type = "integer"; description = "Maximum matching lines to return (default 200)." } }; required = @("pattern") }
@@ -4958,6 +4995,11 @@ while ($true) {
                             try { if ($null -ne $call.args.start_line) { $rfStart = [int]$call.args.start_line } } catch { }
                             try { if ($null -ne $call.args.line_count) { $rfCount = [int]$call.args.line_count } } catch { }
                             $toolResult = Invoke-GemmaReadFileTool -Path ([string]$call.args.path) -StartLine $rfStart -LineCount $rfCount
+                        }
+                        "list_dir" {
+                            $ldMax = 200
+                            try { if ($null -ne $call.args.max_entries) { $ldMax = [int]$call.args.max_entries } } catch { }
+                            $toolResult = Invoke-GemmaListDirTool -Path ([string]$call.args.path) -MaxEntries $ldMax
                         }
                         "grep" {
                             $grepMax = 0
