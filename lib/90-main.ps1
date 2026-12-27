@@ -1601,6 +1601,25 @@ public static class GemmaNativeWindowsDpi {
             if ($usingNvidia -and -not $streamedResponse) {   # streamed responses are already Gemini-shaped
                 if ($null -ne $response.error) { throw "NVIDIA API error: $([string]$response.error.message)" }
                 $response = ConvertFrom-GemmaNvidiaResponse -Response $response
+                # Silence is the worst outcome here. If reasoning was requested and the
+                # blocking response carried none, say it once - the alternative is a user
+                # concluding the feature is broken when the endpoint simply withholds it.
+                $blockingThoughtParts = 0
+                try {
+                    foreach ($bp in @($response.candidates[0].content.parts)) {
+                        if ($null -eq $bp) { continue }
+                        $bpThought = $false
+                        if ($bp -is [System.Collections.IDictionary]) { $bpThought = ($bp.Contains('thought') -and [bool]$bp['thought']) }
+                        elseif ($null -ne $bp.PSObject.Properties['thought']) { $bpThought = [bool]$bp.thought }
+                        if ($bpThought) { $blockingThoughtParts++ }
+                    }
+                } catch { }
+                if ($blockingThoughtParts -eq 0 -and -not $script:OneShot -and -not $script:JsonOutput) {
+                    if (-not [bool]$script:NvidiaNoThoughtNoted) {
+                        $script:NvidiaNoThoughtNoted = $true
+                        Write-Host '[nvidia] this blocking response carried no reasoning. Some NIM endpoints only return thoughts while streaming; try .sse on.' -ForegroundColor DarkYellow
+                    }
+                }
             }
 
             if ([bool]$MIRA_TRACE) {

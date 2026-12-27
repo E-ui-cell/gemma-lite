@@ -195,6 +195,37 @@ function Invoke-GemmaSelfTest {
         Test-One -Name 'Test-GemmaRetryableFailure runs' -Ok $false -Detail $_.Exception.Message
     }
 
+    # ---- 7b2. blocking NVIDIA responses carry their reasoning like streaming does
+    try {
+        $fakeWithReason = [pscustomobject]@{
+            choices = @([pscustomobject]@{ finish_reason = 'stop'; message = [pscustomobject]@{ content = 'the answer'; reasoning_content = 'because reasons' } })
+            usage   = $null
+        }
+        $convReason = ConvertFrom-GemmaNvidiaResponse -Response $fakeWithReason
+        $reasonParts = @($convReason.candidates[0].content.parts)
+        $thoughtPart = @($reasonParts | Where-Object { $_.thought })[0]
+        Test-One -Name 'blocking nvidia keeps reasoning_content as a thought' -Ok ($null -ne $thoughtPart -and [string]$thoughtPart.text -eq 'because reasons')
+        Test-One -Name 'blocking nvidia keeps the answer separate' -Ok (@($reasonParts | Where-Object { -not $_.thought }).Count -eq 1 -and [string](@($reasonParts | Where-Object { -not $_.thought })[0].text) -eq 'the answer')
+
+        # Some endpoints put the reasoning inline in content as a think block instead.
+        $fakeInline = [pscustomobject]@{
+            choices = @([pscustomobject]@{ finish_reason = 'stop'; message = [pscustomobject]@{ content = ('<' + 'think>deep thought<' + '/think>' + ' the answer') } })
+            usage   = $null
+        }
+        $convInline = ConvertFrom-GemmaNvidiaResponse -Response $fakeInline
+        $inlineParts = @($convInline.candidates[0].content.parts)
+        Test-One -Name 'blocking nvidia splits an inline think block into a thought' -Ok (@($inlineParts | Where-Object { $_.thought }).Count -eq 1 -and [string](@($inlineParts | Where-Object { $_.thought })[0].text).Trim() -eq 'deep thought')
+        Test-One -Name 'blocking nvidia strips the think block from the answer' -Ok ([string](@($inlineParts | Where-Object { -not $_.thought })[0].text) -eq 'the answer')
+
+        # Plain content must stay a single answer part.
+        $fakePlain = [pscustomobject]@{ choices = @([pscustomobject]@{ finish_reason = 'stop'; message = [pscustomobject]@{ content = 'just text' } }); usage = $null }
+        $convPlain = ConvertFrom-GemmaNvidiaResponse -Response $fakePlain
+        $plainParts = @($convPlain.candidates[0].content.parts)
+        Test-One -Name 'blocking nvidia leaves plain content alone' -Ok ($plainParts.Count -eq 1 -and -not $plainParts[0].thought)
+    } catch {
+        Test-One -Name 'blocking nvidia conversion runs' -Ok $false -Detail $_.Exception.Message
+    }
+
     # ---- 7c. a retry must not duplicate text that is already on screen
     try {
         $safeClean = [bool](Test-GemmaStreamRetrySafe -AnswerRendered $false -ThoughtRendered $false)

@@ -415,8 +415,20 @@ function ConvertFrom-GemmaNvidiaResponse {
             # NVIDIA reasoning models return message.reasoning_content. Always surface
             # it as a thought part (not gated by .verbose) so the thinking stays visible.
             $nvidiaReason = [string]$message.reasoning_content; if (-not $nvidiaReason) { $nvidiaReason = [string]$message.reasoning }
+            # Some NIM endpoints return the reasoning inline in content, wrapped in
+            #  thinking... response, instead of in reasoning_content. The streaming path already
+            # handles that shape; blocking did not, so the thinking either vanished or was
+            # printed as if it were the answer. Split it out here so both transports agree.
+            $contentText = [string]$contentVal
+            if (-not [string]::IsNullOrWhiteSpace($contentText)) {
+                $inlineThink = [regex]::Match($contentText, '(?is)<think(?:ing)?>(.*?)</think(?:ing)?>')
+                if ($inlineThink.Success) {
+                    if ([string]::IsNullOrWhiteSpace($nvidiaReason)) { $nvidiaReason = [string]$inlineThink.Groups[1].Value }
+                    $contentText = ([regex]::Replace($contentText, '(?is)<think(?:ing)?>.*?</think(?:ing)?>', '')).Trim()
+                }
+            }
             if (-not [string]::IsNullOrWhiteSpace($nvidiaReason)) { [void]$parts.Add(@{ text = $nvidiaReason; thought = $true }) }
-            if (-not [string]::IsNullOrWhiteSpace([string]$contentVal)) { [void]$parts.Add(@{ text = [string]$contentVal }) }
+            if (-not [string]::IsNullOrWhiteSpace($contentText)) { [void]$parts.Add(@{ text = $contentText }) }
             foreach ($tc in @($message.tool_calls)) {
                 if ($null -eq $tc) { continue }
                 $args = $null
