@@ -330,6 +330,7 @@ function Invoke-GemmaPermissionCommand {
     if ($Mode -eq 'ask') {
         Write-Host '[Permission mode: ASK | destructive tool calls prompt with the A/W/D dialog: [a]llow once / [w]allow all for this response / [d]eny (Enter = deny).]' -ForegroundColor Cyan
     } else {
-        Write-Host '[Permission mode: AUTOPILOT | all model-requested tool executions run without confirmation.]' -ForegroundColor Yellow
+        $shotNote = if ([bool]$MIRA_AUTOPILOT_SCREENSHOT) { 'including screen capture, which sends the display to the provider' } else { 'except screen capture, which still asks' }
+        Write-Host ('[Permission mode: AUTOPILOT | model-requested tool executions run without confirmation, {0}.]' -f $shotNote) -ForegroundColor Yellow
     }
 }
