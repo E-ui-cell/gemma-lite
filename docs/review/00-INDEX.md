@@ -15,7 +15,8 @@ Base commit reviewed: `199938f` (`main`). Line numbers drift — re-grep the anc
 | 06 | `06-security-and-trust.md` | execution boundary, policy, injection, sensitive sources, audit | 11 | 7 |
 | 07 | `07-missing-features.md` | what a coding agent needs and this one lacks | 14 | 9 |
 | 08 | `08-engineering-and-tests.md` | tests, CI, module seams, error discipline, output layer | 8 | 6 |
-| | **Total** | | **84** | **46** |
+| 09 | `09-agent-architecture-comparison.md` | Cline / opencode / Claude Code / Gemini CLI compared on payload + turn design, the extracted core, the adoption jobs | 12 | 12 |
+| | **Total** | | **96** | **58** |
 
 `docs/ISSUE-stability-review.md` remains the **executive summary** (the reported 600 s bug, the architecture sketch and its own jobs `J0`–`J15`). Where it and a block document disagree on detail, **the block document wins** — it was written later, with more depth. Two of its jobs (`J2` cancellation, `J3` honest fallback) are referenced below as prerequisites; they are specified there and not duplicated here.
 
@@ -74,6 +75,7 @@ Done         acceptance + tests + docs updated
 * **`NET-J1`** (one transport with budgets and cancellation) — blocks 02/03/04 jobs and the reported bug.
 * **`EXEC-J1`** (child-process execution) — prerequisite for the security block and for every filesystem tool.
 * **`EXEC-J4`** (tool registry) — prerequisite for adding or gating any tool.
+* **`AGE-J*`** (doc 09) — the "adopt the proven core" layer. Not parallel work: each extends an existing job (see its `Extends:` line) and slots into the phase table in §3.1. Starting an `AGE` job before its dependency is a wasted PR.
 
 ---
 
@@ -138,6 +140,27 @@ Notes on the order:
 * `EDIT-J1` is deliberately late: the editor is unpleasant but does not block anything else, and rewriting it after `ENG-J4` (output layer) is far cheaper than before.
 * `ENG-J2`–`ENG-J6` are late on purpose — they are refactors, and doing them before the behaviour fixes would put every fix in a moving file.
 
+### 3.1 Adoption layer (doc 09) — where the `AGE` jobs slot in
+
+Derived from the four-agent comparison, not from a defect. Every one extends an existing job rather than replacing it.
+
+| Phase | Job | Pri | Depends | Effort | Slot after seq | Extends |
+|---|---|---|---|---|---|---|
+| P1 | `AGE-J1` one payload builder + prefix-stability assertion | S0 | NET-J2, HIST-J1 | M | 13 | NET-J2 |
+| P1 | `AGE-J2` batch-first tool set (`read_files`, `run_commands`) | S1 | EXEC-J4 | M | 10 | FEAT-J1, FEAT-J2 |
+| P1 | `AGE-J4` three-tier output pipeline (cap → elide middle → offload + pointer) | S1 | SESS-J2 | M | 16 | EXEC-J1 |
+| P1 | `AGE-J6` repeat-signature loop detection + step budget | S1 | EXEC-J4 | S | 10 | — |
+| P2 | `AGE-J3` checkpoint compaction (summary + verbatim tail + pointers) | S0 | HIST-J1, HIST-J3, SESS-J2 | L | 31 | supersedes the pruning half of HIST-J3 |
+| P3 | `AGE-J5` parallel tool execution | S2 | EXEC-J4, AGE-J2 | M | 26 | — |
+| P3 | `AGE-J7` explicit per-turn context object | S2 | HIST-J1 | M | 44 | ENG-J2 |
+| P3 | `AGE-J8` todo state as a first-class artifact | S2 | EXEC-J4 | S | 39 | FEAT-J9 |
+| P3 | `AGE-J9` cache discipline (measure, document, assert) | S2 | AGE-J1 | S | 29 | NET-J4 |
+| P4 | `AGE-J10` efficiency telemetry | S2 | AGE-J1, HIST-J4 | S | 47 | ENG-J6 |
+| P4 | `AGE-J11` thinking continuity across tool rounds | S1 | HIST-J2, NET-J2 | M | 8 | HIST-J2 |
+| P4 | `AGE-J12` subagent delegation | S3 | AGE-J1…J5 | L | 48 | — |
+
+`AGE-J11` is S1 but scheduled late: the stop-the-bleeding version of the same defect is `HIST-J2`, and the full fix needs the IR and the provider adapters to be trustworthy first.
+
 ---
 
 ## 4. Cross-cutting rules for every job
@@ -183,3 +206,21 @@ These are genuinely good; it is easy to "fix" this script into something worse.
 * `Get-GemmaCliArgs` handling of Explorer's `-Command`/`-File` wrapper (`:11-27`).
 * Media bounding in the *request projection* (`:1949-2051`) and tool-output bounding (`:2105-2172`) — right ideas, wrong thresholds/types.
 * `Test-GemmaToolApproval`'s A/W/D key dialog (no Enter needed) and the turn-scoped "allow all" *idea*.
+
+---
+
+## 7. Verification status of this review set
+
+Every finding was re-audited after the first draft with a scripted check: for each cited anchor, the identifiers named on the same line were looked up within ±6 lines of the cited range in `gemma-lite.ps1` (283 token/anchor pairs). Five substantive errors were found and corrected — listed here because a coding agent that trusted the first draft would have gone looking for code that does not exist:
+
+| Was claimed | Reality | Fixed in |
+|---|---|---|
+| a "compaction" step that summarises and reorders roles via `RemoveRange` | `Invoke-GemmaContextCompaction` (`:2336-2405`) only rewrites oversized `functionResponse` payloads to a stub — **no summarisation at all**; `RemoveRange` is never used in the file | `03` HIST-F4 (rewritten) |
+| rollback via `RemoveRange($roundStartCount, …)` at `:4194-4197` | rollback is `Rollback-MiraTurn` (`:2381-2391`, called `:4032`/`:4503`) plus two inline `RemoveAt` loops (`:3893`, `:4107`) — four copies of one idea | `03` HIST-F3, `07` FEAT-F3 |
+| `Remove-GemmaHistoryMedia` | does not exist; the function is `Remove-GemmaConsumedImages` (`:2020-2055`) | `03` HIST-F7 |
+| Antigravity header skip at `:1092-1096`; `TEST-GemmaSseFallbackEligible` | headers are skipped at `:1084-1088`; the function is `Test-GemmaSseFallbackEligible` (`:448`) | `02` NET-F4/NET-F3 |
+| `edit_file` at `:3116-3160` | the function is `:3128-3190` | `04` SESS-F7 |
+
+Two accuracy upgrades to existing findings: the token estimate is raw `Length/4` arithmetic written out three times (`:2418`, `:2437`, `:3886`), not a helper function; and `Invoke-GemmaHistoryTrim`'s own header comment claims *"whole turns are removed so functionCall/functionResponse pairing is never broken"* while the body calls `$History.RemoveAt(0)` per message (`:2367-2371` vs `:2436`) — now quoted as evidence in HIST-F5.
+
+**Residual risk:** line numbers drift with every edit. Anchors are exact at base commit `199938f`; always re-grep the function name before editing. The findings are deliberately anchored to symbols and behaviour rather than to line numbers.

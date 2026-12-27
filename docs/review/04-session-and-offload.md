@@ -150,7 +150,7 @@ $MIRA_TOOL_MEMORY_MAX_BYTES       = 200000
 |---|---|---|
 | `web_search` (`:2249`) | 10-60 KB of page text | no — capped at 64 KB silently (`:2270`) |
 | `get_skill` (`:1739-1749`) | 32 KB cap | no |
-| `edit_file` (`:3116-3160`) | returns a diff/summary | no (fine) |
+| `edit_file` (`:3128-3190`) | returns one line | no (fine) |
 | `screenshot` (`:3698`) | base64 PNG, MBs | no — goes inline as an image part |
 | `get_tool_output` (`:2320`) | 16 KB chunk | no (by design) |
 
@@ -253,6 +253,8 @@ Wired for **every** tool that can exceed the cap, including `web_search`, `get_s
 ### SESS-J2 · Make offload real (thresholds, coverage, registry)
 
 **Priority:** S0 · **Depends on:** SESS-J1 · **Effort:** M
+
+*Design cross-reference: the intake-cap → elide → offload tiering that this job implements is specified with the four-agent evidence in `09-agent-architecture-comparison.md` (`AGE-J4`, invariants P4–P7).*
 
 **Files:** `:81-92`, `:1583`, `:1393`, `:2270`, `:2284-2350`, `:4294-4304`, tool schema `:3726-3775`.
 

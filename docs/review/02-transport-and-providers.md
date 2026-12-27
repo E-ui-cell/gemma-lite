@@ -23,7 +23,7 @@ The fix is not a patch; it is one transport function and one adapter per provide
 | 1 | `:463` `Invoke-GemmaSseStream` | NVIDIA chat (stream) | 600 s to headers, **none** afterwards | none (falls back) | no |
 | 2 | `:1053` `Invoke-GemmaAntigravityStream` | Gemini + Antigravity chat (stream) | same | none | no |
 | 3 | `:3983` `Invoke-RestMethod` in runspace | all providers, blocking | **infinite** | 4 attempts on `timeout|unavailable|reset|closed|name resolution` | yes (Ctrl+C) |
-| 4 | `:877` `Invoke-AntigravityPost` | project/models/search | **infinite** | 3 attempts in `Invoke-GemmaAntigravitySearchRequest` only | no |
+| 4 | `:877-879` `Invoke-AntigravityPost` | project/models/search | **infinite** | 3 attempts in the search request path only | no |
 | 5 | `:768` `Invoke-AntigravityTokenRequest` | OAuth refresh | **infinite** | none | no |
 | 6 | `:209` `Get-GeminiModels` | model catalogue | **infinite** | pagination only (100 pages) | no |
 | 7 | `:358` `Get-GemmaNvidiaModels` | model catalogue | 30 s | none | no |
@@ -94,9 +94,9 @@ which is where "the CLI is unstable" comes from — the CLI knows the cause and 
 
 Inside the loop, three booleans are recomputed every round (`:3817-3819`) and the URL/headers/payload are chosen by an `if/elseif/else` chain (`:3820-3846`). Consequences:
 
-* The Gemini **API-key** provider reuses the *Antigravity* streamer (`:3917`), so it inherits Antigravity-specific header handling (`:1092-1096` skips `User-Agent`/`Accept`) even though it has none of the Antigravity headers. Any fix in one path changes the other.
+* The Gemini **API-key** provider reuses the *Antigravity* streamer (`:3917`), so it inherits Antigravity-specific header handling (`:1084-1088` skips `User-Agent`/`Accept`/`Content-Type` in `Headers.Add` and sets `UserAgent` separately) even though it has none of the Antigravity headers. Any fix in one path changes the other.
 * The Gemini URL embeds `$MODEL` (`:3844`) while the envelope path embeds `$MODEL` too (`:3827`) but NVIDIA uses `$script:MODEL` (`:432`) — after `.model` sets `$script:MODEL`, the loop's plain `$MODEL` resolves to the same variable *only because both live at script scope*. This is an accident waiting for the first function boundary: a `$MODEL` read inside a function would return `$null`.
-* `TEST-GemmaSseFallbackEligible` and the fallback rebuild must know the provider again (`:3941-3955`), duplicating the same switch a third time.
+* `Test-GemmaSseFallbackEligible` (`:448`) and the fallback rebuild (`:3941-3955`) must know the provider again, duplicating the same switch a third time.
 
 **Standard approach:** one `$Provider` object per backend (`Name`, `ChatUrl`, `Headers()`, `BuildBody()`, `Parse()`), selected once per turn. The loop then never mentions a provider.
 

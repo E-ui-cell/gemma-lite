@@ -1,6 +1,6 @@
 # 03 — Conversation state and history integrity
 
-**Scope:** `$Contents` — the single in-memory transcript — and everything that mutates it: `New-GemmaAssistantMessage` (`:404-418`), the turn loop's rollback/append logic (`:3679-3706`, `:3807-3812`, `:4170-4200`, `:4460-4490`), `Add-GemmaHistoryMessage` (`:1641-1649`), `Invoke-GemmaHistoryTrim` (`:2360-2440`), `Invoke-GemmaContextCompaction` (`:2280-2355`), `Repair-GemmaMessages` (`:3192`, invoked at `:4484`), `Remove-GemmaConsumedImages` (`:2020`, invoked at `:4487`), and the token estimates (`:2418`, `:3875-3886`).
+**Scope:** `$Contents` — the single in-memory transcript — and everything that mutates it: `New-GemmaAssistantMessage` (`:404-418`), the turn loop's rollback/append logic (`:3679-3706`, `:3807-3812`, `:4170-4200`, `:4460-4490`), `Add-GemmaHistoryMessage` (`:1641-1649`), `Invoke-GemmaHistoryTrim` (`:2360-2440`), `Invoke-GemmaContextCompaction` (`:2336-2405`) — tool-output pruning, not summarisation, `Repair-GemmaMessages` (`:3192`, invoked at `:4484`), `Remove-GemmaConsumedImages` (`:2020`, invoked at `:4487`), and the token estimates (`:2418`, `:3875-3886`).
 **Findings:** 9 (2 S0, 4 S1, 2 S2, 1 S3) · **Jobs:** 5
 **Read first:** `00-INDEX.md` §2, `ISSUE-stability-review.md` HIST-01/02.
 
@@ -8,7 +8,7 @@
 
 ## 1. Verdict
 
-`$Contents` is a flat `ArrayList` of provider-shaped hashtables — not an internal representation — and **nine different code paths mutate it** with no shared invariants. The result is a transcript that is silently malformed after almost any interesting event: a failure mid-stream, a tool round, a compaction, a trim, a history repair, or a session reload. Every malformation is then reported by the provider as a 400 with a message nobody reads (see NET-F3).
+`$Contents` is a flat `ArrayList` of provider-shaped hashtables — not an internal representation — and **nine different code paths mutate it** with no shared invariants. The result is a transcript that is silently malformed after almost any interesting event: a failure mid-stream, a tool round, a tool-output prune, a trim, a history repair, or a session reload. Every malformation is then reported by the provider as a 400 with a message nobody reads (see NET-F3).
 
 The state layer must own three rules and enforce them in one place: **(a)** every tool call has exactly one matching response in the next turn, **(b)** roles alternate legally for every provider, **(c)** nothing is removed without removing its pair. Today rule (a) is violated by design (`:408`), rule (b) is violated by trim/compaction, and rule (c) is not implemented anywhere.
 
@@ -21,7 +21,7 @@ $Contents = [System.Collections.ArrayList]::new()        :2443   (session-global
 turn:      $turnStartCount = $Contents.Count             :3681
            add user message (+ images, + offload note)   :3684-3690
   round:   $roundStartCount = $Contents.Count            :3807
-           compaction (proactive)                        :3888  KeepRecentTurns 6
+           tool-output prune (proactive)                 :3888  KeepRecentTurns 6
            trim      (proactive)                         :3890  KeepRecentTurns 4
            request → stream/blocking
            on failure: rollback to $roundStartCount      :4194-4197
@@ -57,10 +57,10 @@ Second-order: when the model emits two calls in one turn, both responses are sep
 | Writer | Line | Invariant risk |
 |---|---|---|
 | user turn append | `:3684-3690` | adds a user message even if the previous turn ended with an unanswered tool call |
-| rollback on failure | `:4194-4197` | `RemoveRange($roundStartCount, …)` — safe, but only covers the current round |
+| rollback on failure | `:2381-2391` `Rollback-MiraTurn`, called `:4032`/`:4503`, plus inline `RemoveAt` loops at `:3893`/`:4107` | four copies of the same idea; covers only the current round |
 | assistant append | `:4170-4200` | may append an **empty** assistant message when the stream produced nothing (then `$null` content) |
 | tool result append | `:4281-4300` | one message per call, no pairing record |
-| compaction | `:3888`, `:4102` | replaces a range with a single user message — see HIST-F4 |
+| pruning | `:3888`, `:4102` (`Invoke-GemmaContextCompaction`) | rewrites old tool payloads to stubs in place — see HIST-F4 |
 | trim | `:3890`, `:4104` | `RemoveAt(0)` — see HIST-F5 |
 | session load | `:3493-3600` | restores whatever was on disk, unvalidated |
 | repair | `:3192-3290` via `:4484` | mints call ids it never writes back; ignores empty parts and leading-assistant turns |
@@ -70,22 +70,30 @@ Nothing asserts: alternation, tool pairing, non-empty content, no leading assist
 
 **Standard approach:** a single `Add-GemmaTurn` / `Add-GemmaToolResults` API that validates before appending, and `Assert-GemmaHistory` used in tests and (debug mode) before every request.
 
-### HIST-F4 · S1 · Compaction can orphan tool calls and reverse role order · `verified`
+### HIST-F4 · S1 · There is no compaction — only destructive pruning of old tool output, with no recovery pointer · `verified`
 
-`Invoke-GemmaContextCompaction` (`:2280-2355`): takes everything except the last 6 messages, summarises it with a separate model call, then `RemoveRange(0, n)` and `Insert(0, summary-as-user-message)` (`:2320-2345`).
+`Invoke-GemmaContextCompaction` (`:2336-2405`) is the function named "compaction". It does **not** summarise anything. It walks the transcript up to `$Contents.Count - $KeepRecentTurns` (a **message** count, `:2341`), and for every `user` turn it finds whose `functionResponse` serialises to more than 4 000 chars, it replaces the payload with:
 
-Two failures:
+```json
+{ "output": "Output of tool 'run_powershell' was pruned from context to stay within the token budget.
+             Ask for the command to be re-run if you need the data again." }
+```
 
-1. The cut point is a **message count**, not a turn boundary. If message 6-N-1 is an assistant message with `functionCall` parts, the summary is inserted, the assistant call survives, and its `functionResponse` (which is *after* the cut, or removed) no longer matches → provider 400 `function_response without preceding function_call` / `tool_call_id not found`.
-2. The summary is inserted as a `user` message; the message that follows may be an `assistant` message that answered a *user* message that no longer exists. Providers that require user-first alternation accept this, but Gemini rejects a transcript that starts with a followed assistant turn in some configurations, and the model loses the question it was answering.
+That is the entire memory strategy. Consequences, all of them user-visible:
 
-Also: the compaction summariser is invoked with the *whole* history minus 6 (`:2296`), i.e. up to 250k tokens, so compaction itself can exceed the context window — the one operation meant to prevent overflow can cause it.
+1. **Information is destroyed, not compressed.** The model is told to *re-run the command*. For a 20-minute build, an expensive search, or a command with side effects (`git log`, a deploy check, a database query) re-running is not free and may not be possible. There is no summary, no file pointer, no id — because the offload path that would supply one is dead (`SESS-F5`).
+2. **Scope is a message count, not a turn boundary** (`:2341`). In a long tool loop (12 tool calls inside one turn) the pruning window reaches *into the current turn* and stubs the very results the model is working from, mid-task.
+3. **It only prunes tool responses.** Large user text (a pasted 30 KB log via `.text`, a `.file` ingest) and large assistant turns are never pruned, so the budget can be exceeded with nothing to do about it.
+4. **Nothing tells the user.** The only signal is one line printed at `:3892` listing counts, and only when the *pre-request estimate* tripped the budget.
+5. **No reversible form.** A summary can be re-read; a stub cannot. Compare `SESS-J2` (offload with an id the model can page through) — the stub should carry that id, and today it cannot.
 
-**Standard approach:** compact on **turn boundaries** (a turn = user message + following assistant/tool messages), keep the last N *turns* (`KeepRecentTurns` should mean turns, not messages), summarise in bounded chunks, and emit the summary as a `user` message followed by a synthetic `assistant` acknowledgement (`"Understood — continuing from the summary above."`) so alternation is well-formed.
+The neighbouring `Invoke-GemmaHistoryTrim` (`:2360-2440`) is the only thing that ever removes turns, and it removes **messages** one at a time (HIST-F5). So the CLI's complete memory management is: stub old tool output, then delete the oldest messages until the estimate fits.
+
+**Standard approach:** three distinct mechanisms, in this order of preference — (a) keep tool output out of the transcript in the first place (inline cap + offload id: `SESS-J2`), (b) when the budget is hit, **summarise** whole turns into a checkpoint the model can reason from (design in `09-agent-architecture-comparison.md`, `AGE-J3`), (c) only as a last resort drop whole turns from the front (`HIST-J3`). Every case must leave a pointer that can be recovered.
 
 ### HIST-F5 · S1 · Trim removes messages one by one and silently breaks pairing · `verified`
 
-`Invoke-GemmaHistoryTrim` (`:2360-2440`): while the estimate exceeds the budget, `RemoveAt(0)` (`:2436`), with a loop guard to stop when count ≤ `KeepRecentTurns`. Nothing checks whether index 0 is a `function`/`tool` message, an assistant message, or an image-only message. It also removes *one message at a time* and re-estimates each time, which is O(n²) over a 200-message history and produces a different cut point on every run for the same input (the estimate depends on string lengths only, so it is at least deterministic — but the cut is arbitrary).
+`Invoke-GemmaHistoryTrim` (`:2360-2440`): while the estimate exceeds the budget, `RemoveAt(0)` (`:2436`), with a loop guard to stop when count ≤ `KeepRecentTurns`. Nothing checks whether index 0 is a `function`/`tool` message, an assistant message, or an image-only message. The function's own header comment (`:2367-2371`) claims *"Whole turns are removed so functionCall/functionResponse pairing is never broken"* — the body removes **one message at a time** and never checks roles. It also re-estimates each iteration, which is O(n²) over a 200-message history and produces a different cut point on every run for the same input (the estimate depends on string lengths only, so it is at least deterministic — but the cut is arbitrary).
 
 Its `KeepRecentTurns 4` is a message count, so with tool calls a "4" can be a single turn.
 
@@ -107,7 +115,7 @@ So the CLI can trim to 250k for a 128k model (guaranteed 400), or refuse to trim
 
 `:4170-4200` appends the assistant message after the stream ends even when no text, no thought and no tool call arrived (e.g. the stream was terminated by the idle timeout in the middle of a thought). The result is `@{role='assistant'; content=''}` — Gemini accepts it, NIM sometimes returns `400 contents[2].parts must not be empty`, and the *next* turn is now user→assistant(empty)→user, which several providers treat as an error.
 
-Likewise `:4486` `Remove-GemmaHistoryMedia` can leave `content` as an empty `ArrayList` when the only part was an image.
+Likewise the per-turn `Remove-GemmaConsumedImages` call (`:4486`, body `:2020-2055`) can leave `parts` as an empty array when the only part was an image, and no validator exists to notice.
 
 **Standard approach:** validation in `Add-GemmaTurn`: no empty content, no empty parts array; if the assistant produced nothing, do **not** append — roll back and report the failure.
 
@@ -229,22 +237,25 @@ Trim/compact only at turn granularity, and only when `$used -gt $budget`.
 **Tests:** `History.Tests.ps1::reasoning-not-replayed`.
 **Done:** acceptance + no regression in live thinking display.
 
-### HIST-J3 · Turn-granular trim and compaction with a real budget
+### HIST-J3 · Turn-granular trim, recoverable stubs, real budget
 
-**Priority:** S1 · **Depends on:** HIST-J1 · **Effort:** M
+**Priority:** S1 · **Depends on:** HIST-J1, SESS-J2 · **Effort:** M
 
-**Files:** `:2280-2355` (compaction), `:2360-2440` (trim), `:3872-3905`, `:4090-4110`.
+*Design cross-reference: the summary checkpoint that replaces destruction with compression is `09-agent-architecture-comparison.md` `AGE-J3` (invariants P8–P10).*
+
+**Files:** `:2336-2405` (the function currently called compaction), `:2360-2440` (trim), `:3872-3905`, `:4090-4110`.
 
 **Steps**
 
-1. Implement `Get-GemmaContextBudget` (§4.2) with a per-model `ContextLimit`.
-2. Trim: drop whole turns from the front until `used <= budget`, never splitting a turn; recompute in one pass.
-3. Compact: summarise whole turns in bounded chunks (≤ 60k tokens per summariser call), keep the last `KeepRecentTurns` **turns**, emit summary as `user` + synthetic `assistant` ack.
-4. Call each at most once per round; log `[context] 184k/250k → compacted 6 turns (142k)`.
-5. Remove the fixed `250000` default in favour of the model's limit (keep the variable as an override cap).
+1. Implement `Get-GemmaContextBudget` (§4.2) with a per-model `ContextLimit` (`FEAT-J5` supplies it).
+2. Rename the current function to `Invoke-GemmaToolOutputPrune` and scope it to **completed turns only** (never touch the current round), keeping the "oldest first, stop when the budget is met" rule.
+3. Make the stub **recoverable**: include the tool name, the byte count, a `get_tool_output` id when the output was offloaded (`SESS-J2`), and — when it was not offloaded — an explicit `rerun_hint` naming the exact command/args so the model can decide, instead of "ask for the command to be re-run".
+4. Trim: drop whole turns from the front until `used <= budget`; never split a turn; recompute in one pass (today's loop re-estimates per element, `:2418-2437`).
+5. Call each at most once per round; log `[context] 184k/250k → pruned 9 tool outputs (-61k), dropped 3 turns (-22k)`.
+6. Remove the fixed `250000` default in favour of the model limit (keep the variable as an override cap). The summary-checkpoint mechanism is `AGE-J3`, not this job.
 
-**Acceptance:** a 300k-token fixture trims to budget with `Assert-GemmaHistory` clean; a tool-heavy history never loses a call/response pair; compaction works when the summariser itself is near the limit; the same input produces the same cut (deterministic).
-**Tests:** `Context.Tests.ps1` — budget maths, turn-cut invariants, chunking.
+**Acceptance:** a 300k-token fixture ends under budget with `Assert-GemmaHistory` clean; a 12-call tool round never has its own results pruned; every stub contains either an offload id or a runnable hint; the same input produces the same cut (deterministic); no user/assistant text turn is ever pruned by this function.
+**Tests:** `Context.Tests.ps1` — budget maths, turn-cut invariants, stub content, current-round protection.
 **Done:** acceptance + no 400 `function_response` errors in the regression run.
 
 ### HIST-J4 · Real usage accounting

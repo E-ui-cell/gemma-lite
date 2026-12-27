@@ -42,7 +42,7 @@ Consequences, each observed in the code paths that would be used instead:
 
 * `edit_file` overwrites in place with no backup (`:3185-3186`).
 * `Remove-Item` via `run_powershell` has no trash/backup.
-* There is no `.undo` to drop the last exchange, no `.retry`, no `.edit` to resend a corrected prompt — even though the transcript is right there in `$Contents` and dropping a turn is `RemoveRange($turnStartCount, …)`, code that already exists in the rollback path (`:4194-4197`).
+* There is no `.undo` to drop the last exchange, no `.retry`, no `.edit` to resend a corrected prompt — even though the transcript is right there in `$Contents`, and `Rollback-MiraTurn -StartCount $turnStartCount` (`:2381-2391`, called at `:4032` and `:4503`) already does exactly that on failure.
 
 **Why it costs the user:** the natural reaction to a bad turn ("that's wrong, try again with this extra constraint") requires retyping and pays for the bad turn twice in tokens.
 
@@ -132,6 +132,8 @@ Ordered so that each is independently useful and independently mergeable.
 ### FEAT-J1 · File-reading tools: `read_file`, `list_dir`, `glob`, `grep`
 
 **Priority:** S1 · **Depends on:** EXEC-J4 (registry) · **Effort:** M — **highest value per hour in this program**
+
+*Design cross-reference: the batch-first shape (`read_files` with per-file ranges, plural `run_commands`) and the wording of the tool descriptions are specified in `09-agent-architecture-comparison.md` (`AGE-J2`, invariant P3).*
 
 **Steps**
 
