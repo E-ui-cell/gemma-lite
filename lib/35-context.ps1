@@ -644,6 +644,7 @@ function Add-GemmaHistoryEntry {
     try {
         $flat = ($Text -replace "[`r`n]+", ' / ').Trim()
         if ([string]::IsNullOrWhiteSpace($flat)) { return }
+        if ($flat.StartsWith('.')) { return }
         if ($flat.Length -gt 4000) { $flat = $flat.Substring(0, 4000) }
         $histDir = Split-Path -Parent $histPath
         if ($histDir -and -not (Test-Path -LiteralPath $histDir)) { [void](New-Item -ItemType Directory -Path $histDir -Force) }
