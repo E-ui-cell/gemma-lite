@@ -52,6 +52,10 @@ $lines = $text -split "`r?`n"
 
 Write-Host ""
 Write-Host ("gemma-lite contract tests  -  " + $Path) -ForegroundColor Cyan
+$buildTag = 'unknown'
+$tagMatch = [regex]::Match($text, "\$script:GemmaBuildTag = '([^']+)'")
+if ($tagMatch.Success) { $buildTag = $tagMatch.Groups[1].Value }
+Write-Host ("build: " + $buildTag) -ForegroundColor DarkGray
 Write-Host ("entry lines: " + (($entryText -split "`r?`n").Count) + "   modules: " + $libFiles.Count + "   total lines: " + $lines.Count) -ForegroundColor DarkGray
 
 # ---------------------------------------------------------------- 0. module layout

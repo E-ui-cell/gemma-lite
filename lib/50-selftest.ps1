@@ -22,7 +22,7 @@ function Invoke-GemmaSelfTest {
     }
 
     Write-Host ''
-    Write-Host 'gemma-lite self test' -ForegroundColor Cyan
+    Write-Host ('gemma-lite self test  (build ' + [string]$script:GemmaBuildTag + ', ' + [int]$script:GemmaLibModules.Count + ' modules)') -ForegroundColor Cyan
     Write-Host ''
 
     # ---- 1. output caps elide and say so
