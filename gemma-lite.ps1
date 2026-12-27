@@ -3642,15 +3642,34 @@ while ($true) {
             continue
         }
         $fileName = if ($sessionName.EndsWith(".json")) { $sessionName } else { "$sessionName.json" }
-        if (Test-Path $fileName) {
-            $jsonContent = Get-Content -Path $fileName -Raw -Encoding UTF8
-            $loadedData = $jsonContent | ConvertFrom-Json
-            $Contents.Clear()
-            foreach ($turn in $loadedData.Contents) { [void]$Contents.Add($turn) }
-            Write-Host "`n[Session loaded from $fileName]" -ForegroundColor Green
-        } else {
+        if (-not (Test-Path -LiteralPath $fileName)) {
             Write-Host "`n[Error: Session file not found -> $fileName]" -ForegroundColor Red
+            continue
         }
+        # Parse and validate BEFORE clearing: a truncated or hand-edited file used
+        # to wipe the live conversation and only then fail on the next request.
+        $loadedTurns = $null
+        try {
+            $jsonContent = Get-Content -LiteralPath $fileName -Raw -Encoding UTF8
+            if ([string]::IsNullOrWhiteSpace($jsonContent)) { throw 'file is empty' }
+            $loadedData = $jsonContent | ConvertFrom-Json
+            if ($null -eq $loadedData -or $null -eq $loadedData.PSObject.Properties['Contents']) {
+                throw "no 'Contents' property"
+            }
+            $loadedTurns = @($loadedData.Contents)
+            if ($loadedTurns.Count -eq 0) { throw "'Contents' is empty" }
+            foreach ($turn in $loadedTurns) {
+                if ($null -eq $turn -or [string]::IsNullOrWhiteSpace([string]$turn.role)) {
+                    throw 'a turn is missing its role'
+                }
+            }
+        } catch {
+            Write-Host "`n[Error: $fileName could not be loaded ($($_.Exception.Message)). Current history left untouched.]" -ForegroundColor Red
+            continue
+        }
+        $Contents.Clear()
+        foreach ($turn in $loadedTurns) { [void]$Contents.Add($turn) }
+        Write-Host "`n[Session loaded from $fileName -> $($Contents.Count) turn(s)]" -ForegroundColor Green
         continue
     }
 
