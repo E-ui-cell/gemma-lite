@@ -1477,7 +1477,7 @@ public static class GemmaNativeWindowsDpi {
                     # the model, not an API failure that kills the turn.
                     try {
                     switch ($toolName) {
-                        "get_current_datetime" {
+                        "write_file" {
                             $wfAppend = $false
                             try { if ($null -ne $call.args.append) { $wfAppend = [bool]$call.args.append } } catch { }
                             $toolResult = Invoke-GemmaWriteFileTool -Path ([string]$call.args.path) -Content ([string]$call.args.content) -Append $wfAppend

@@ -83,6 +83,46 @@ Check -Name "no duplicate registry names" -Ok (($registryNames | Sort-Object -Un
 $noDispatch = @($registryNames | Where-Object { $text -notmatch ('"' + [regex]::Escape($_) + '"\s*\{') })
 Check -Name "every registry tool has a dispatch case" -Ok ($noDispatch.Count -eq 0) -Detail ("no dispatch: " + ($noDispatch -join ', '))
 
+# A case label can survive while its body is another tool's (that happened to
+# write_file: the body was right, the label said get_current_datetime). So check
+# both directions: no duplicate labels, and each known handler called from its own case.
+$caseLabels = @([regex]::Matches($text, '(?m)^\s+"([a-z_]+)" \{$') | ForEach-Object { $_.Groups[1].Value })
+$dupLabels = @($caseLabels | Group-Object | Where-Object { $_.Count -gt 1 } | ForEach-Object { $_.Name })
+Check -Name "no duplicate dispatch labels" -Ok ($dupLabels.Count -eq 0) -Detail ("duplicated: " + ($dupLabels -join ', '))
+
+$dispatchExpectations = [ordered]@{
+    write_file     = 'Invoke-GemmaWriteFileTool'
+    edit_file      = 'Invoke-GemmaEditFileTool'
+    read_file      = 'Invoke-GemmaReadFileTool'
+    read_files     = 'Invoke-GemmaReadFilesTool'
+    grep           = 'Invoke-GemmaGrepTool'
+    glob           = 'Invoke-GemmaGlobTool'
+    list_dir       = 'Invoke-GemmaListDirTool'
+    run_powershell = 'Invoke-GemmaPowerShellTool'
+    run_commands   = 'Invoke-GemmaRunCommandsTool'
+    screenshot     = 'Invoke-GemmaScreenshotTool'
+    update_plan    = 'Invoke-GemmaPlanTool'
+    quick_web      = 'Invoke-GemmaQuickWeb'
+    get_tool_output = 'Get-GemmaToolOutput'
+    get_skill      = 'Get-GemmaSkill'
+    web_search     = 'Invoke-GemmaWebSearch'
+    get_current_datetime = 'DateTimeOffset'
+}
+$labelLines = @()
+for ($li = 0; $li -lt $lines.Count; $li++) {
+    if ($lines[$li] -match '^\s+"([a-z_]+)" \{$') { $labelLines += $li }
+}
+$misplaced = @()
+for ($li = 0; $li -lt $labelLines.Count; $li++) {
+    $caseName = ([regex]::Match($lines[$labelLines[$li]], '"([a-z_]+)"')).Groups[1].Value
+    if (-not $dispatchExpectations.Contains($caseName)) { continue }
+    $bodyEnd = $lines.Count
+    if ($li + 1 -lt $labelLines.Count) { $bodyEnd = $labelLines[$li + 1] }
+    $body = ($lines[$labelLines[$li]..($bodyEnd - 1)] -join "`n")
+    if ($body -notmatch [regex]::Escape($dispatchExpectations[$caseName])) { $misplaced += $caseName }
+}
+Check -Name "each dispatch case calls its own handler" -Ok ($misplaced.Count -eq 0) -Detail ("wrong body: " + ($misplaced -join ', '))
+
 $kindsAllowed = @('read', 'write', 'net', 'screen', 'exec')
 $badKinds = @($kinds | Where-Object { $kindsAllowed -notcontains $_ })
 Check -Name "tool kinds are from the known set" -Ok ($badKinds.Count -eq 0) -Detail ("bad kinds: " + ($badKinds -join ', '))
