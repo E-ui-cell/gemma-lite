@@ -5,6 +5,7 @@ param(
     # Scriptable one-shot mode: no banner, no colour, one JSON document on stdout
     # and a real exit code (FEAT-J3).
     [switch]$Json,
+    [switch]$Resume,
     [Parameter(ValueFromRemainingArguments = $true)][string[]]$RemainingArgs
 )
 
@@ -142,6 +143,8 @@ $MIRA_TRACE = $false                        # one line per request: provider, mo
 $MIRA_UNTRUSTED_ENVELOPE = $true            # wrap tool output in untrusted-data markers (SEC-J3)
 $MIRA_PROTECTED_PATHS = $true               # refuse file-tool writes into system/secret locations (SEC-J5)
 $MIRA_CONFIG_FILE = $(if ($env:GEMMA_CONFIG) { $env:GEMMA_CONFIG } else { Join-Path (Join-Path $HOME '.gemma') 'config.json' })
+$MIRA_SESSIONS_DIR = Join-Path (Join-Path $HOME '.gemma') 'sessions'
+$MIRA_AUTOSAVE = $true                      # save the conversation after every completed turn
 
 $MIRA_TOOL_MEMORY_MAX_BYTES = 200000        # Tool outputs above this are offloaded to disk; only a summary stays in context
 $MIRA_TOOL_MEMORY_DIR = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'MiraToolMemory'
@@ -2064,6 +2067,38 @@ function Invoke-GemmaGlobTool {
 }
 
 # ==============================================================================
+# SESSION SNAPSHOTS (SESS-J4)
+# One function used by autosave so every snapshot has the same shape as
+# .exportsession (Version 2 + ExportedAt + Contents) and is written atomically.
+# ==============================================================================
+function Save-GemmaSession {
+    param([string]$Path, [object]$History)
+    # Inline images are megabytes of base64 each; a snapshot keeps a placeholder
+    # instead so autosave cannot grow without bound (SESS-J5 groundwork).
+    $sanitised = New-Object System.Collections.Generic.List[object]
+    foreach ($t in @($History)) {
+        if ($null -eq $t) { continue }
+        $parts = New-Object System.Collections.Generic.List[object]
+        foreach ($part in @($t.parts)) {
+            if ($null -eq $part) { continue }
+            $media = $null
+            try { $media = $part.inline_data } catch { $media = $null }
+            if ($null -ne $media) { [void]$parts.Add(@{ text = '[image omitted from snapshot]' }); continue }
+            [void]$parts.Add($part)
+        }
+        [void]$sanitised.Add([pscustomobject]@{ role = $t.role; parts = @($parts.ToArray()) })
+    }
+    $doc = [ordered]@{
+        Version     = 2
+        ExportedAt  = (Get-Date).ToString('o')
+        SessionName = 'Mira'
+        Contents    = @($sanitised.ToArray())
+    }
+    $full = Save-GemmaTextFile -Path $Path -Content ($doc | ConvertTo-Json -Depth 10)
+    return $full
+}
+
+# ==============================================================================
 # WRITE TOOL + UNDO (FEAT-J2)
 # write_file backs up whatever it is about to destroy and records the change on a
 # stack that .undo pops, so a bad rewrite by the model is a one-command rollback.
@@ -3243,6 +3278,28 @@ function Invoke-GemmaHistoryTrim {
 
 $Contents = [System.Collections.ArrayList]::new()
 
+# --resume restores the autosave snapshot before the first prompt (SESS-J4).
+if ($Resume) {
+    $resumePath = Join-Path ([string]$MIRA_SESSIONS_DIR) '_autosave.json'
+    try {
+        if (Test-Path -LiteralPath $resumePath -PathType Leaf) {
+            $resumeText = Get-Content -LiteralPath $resumePath -Raw -Encoding UTF8
+            $resumeData = $resumeText | ConvertFrom-Json
+            if ($null -ne $resumeData -and $null -ne $resumeData.PSObject.Properties['Contents']) {
+                foreach ($turn in @($resumeData.Contents)) {
+                    if ($null -ne $turn -and -not [string]::IsNullOrWhiteSpace([string]$turn.role)) { [void]$Contents.Add($turn) }
+                }
+                if (Get-Command Repair-GemmaMessages -ErrorAction SilentlyContinue) { [void](Repair-GemmaMessages -History $Contents -FromIndex 0) }
+                Write-Host ("[Resume] {0} turn(s) restored from {1}" -f $Contents.Count, $resumePath) -ForegroundColor DarkGray
+            }
+        } else {
+            Write-Host ("[Resume] no snapshot at {0}" -f $resumePath) -ForegroundColor Yellow
+        }
+    } catch {
+        Write-Host ("[Resume] could not restore {0}: {1}" -f $resumePath, $_.Exception.Message) -ForegroundColor Yellow
+    }
+}
+
 # MIRA INPUT HISTORY STATE - history-patch.ps1
 $script:MiraInputHistory = [System.Collections.Generic.List[string]]::new()
 $script:MiraHistoryIndex = -1
@@ -3256,7 +3313,7 @@ $script:MiraHistoryMax = $MIRA_MAX_HISTORY
 # Mira owns the console input buffer through Read-GemLineFallback.
 $script:UsePSReadLine = $false
 
-$script:GemCommands = @('.q','.clear','.diff','.file','.text','.save','.undo','.tools','.last','.copy','.usage','.exportsession','.loadsession','.shot','.model','.effort','.verbose','.sse','.auth','.grounding','.ask','.autopilot','.skills','.skill')
+$script:GemCommands = @('.q','.clear','.diff','.file','.text','.save','.undo','.tools','.retry','.last','.copy','.usage','.sessions','.exportsession','.loadsession','.shot','.model','.effort','.verbose','.sse','.auth','.grounding','.ask','.autopilot','.skills','.skill')
 
 function Get-GemCommands([string]$p) {
     @(
@@ -4108,7 +4165,7 @@ function Repair-GemmaMessages {
 # Short interactive entry points: -p asks Mira; -e generates a command without running it.
 if (-not $script:OneShot) {
     try { Clear-Host } catch {}
-    Write-Host "Commands: '.q' | '.clear' | '.save' | '.undo' | '.tools' | '.last' | '.copy' | '.usage' | '.exportsession' | '.loadsession' | '.diff' | '.text' | '.file' | '.shot' | '.model [provider:model-id]' | '.effort' | '.verbose' | '.sse' | '.auth' | '.grounding' | '.ask' | '.autopilot' | '.skills' | '.skill <name>' | '!<cmd>' | '-p <request>' | '-e <command request>'`n" -ForegroundColor DarkGray
+    Write-Host "Commands: '.q' | '.clear' | '.save' | '.undo' | '.tools' | '.retry' | '.last' | '.copy' | '.usage' | '.sessions' | '.exportsession' | '.loadsession' | '.diff' | '.text' | '.file' | '.shot' | '.model [provider:model-id]' | '.effort' | '.verbose' | '.sse' | '.auth' | '.grounding' | '.ask' | '.autopilot' | '.skills' | '.skill <name>' | '!<cmd>' | '-p <request>' | '-e <command request>'`n" -ForegroundColor DarkGray
 }
 
 # ==============================================================================
@@ -4154,14 +4211,21 @@ function Normalize-MiraReply {
 while ($true) {
     if ($script:OneShotCompleted) { break }
     # Single owner of the interactive input buffer.
-    if ($script:OneShot) { $firstLine = $Prompt; $Prompt = $null } else { $firstLine = Read-GemLineFallback }
+    if (-not [string]::IsNullOrWhiteSpace([string]$script:PendingInput)) {
+        # .retry re-queues the previous request instead of asking for input again.
+        $firstLine = [string]$script:PendingInput
+        $script:PendingInput = $null
+    }
+    elseif ($script:OneShot) { $firstLine = $Prompt; $Prompt = $null } else { $firstLine = Read-GemLineFallback }
     if ([string]::IsNullOrWhiteSpace($firstLine)) { continue }
 
     $lineBuffer = [System.Collections.Generic.List[string]]::new()
     $lineBuffer.Add($firstLine)
 
     $rawInput = [string]::Join("`n", $lineBuffer)
-    $trimmedInput = $rawInput.Trim()    # MIRA INPUT HISTORY - record accepted input
+    $trimmedInput = $rawInput.Trim()
+    if (-not $trimmedInput.StartsWith('.')) { $script:LastUserInput = $rawInput }
+    # MIRA INPUT HISTORY - record accepted input
     if (-not [string]::IsNullOrWhiteSpace($rawInput)) {
         # Trim to the history cap defensively: the Count check and RemoveAt can
         # disagree if the list shrank in between, so loop and re-check instead
@@ -4285,6 +4349,36 @@ while ($true) {
         $requestedModel = ""
         if ($trimmedInput.Length -gt 6) { $requestedModel = $trimmedInput.Substring(6).Trim() }
         Invoke-GeminiModelSwitcher -RequestedModel $requestedModel
+        continue
+    }
+
+    if ($trimmedInput -eq ".sessions") {
+        Write-Host ("`n[Sessions] {0}" -f [string]$MIRA_SESSIONS_DIR) -ForegroundColor DarkCyan
+        try {
+            if (Test-Path -LiteralPath ([string]$MIRA_SESSIONS_DIR)) {
+                $sessionFiles = @(Get-ChildItem -LiteralPath ([string]$MIRA_SESSIONS_DIR) -Filter '*.json' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 25)
+                if ($sessionFiles.Count -eq 0) { Write-Host '  (none yet)' -ForegroundColor Gray }
+                foreach ($sf in $sessionFiles) {
+                    Write-Host ("  {0,-28} {1,8:N1} KB  {2:yyyy-MM-dd HH:mm}" -f $sf.Name, ($sf.Length / 1KB), $sf.LastWriteTime) -ForegroundColor Gray
+                }
+                Write-Host ("  load one with .loadsession <full path>, or start with -Resume for the autosave") -ForegroundColor DarkGray
+            } else {
+                Write-Host '  (directory does not exist yet)' -ForegroundColor Gray
+            }
+        } catch {
+            Write-Host ("  could not list sessions: {0}" -f $_.Exception.Message) -ForegroundColor Yellow
+        }
+        continue
+    }
+
+    if ($trimmedInput -eq ".retry") {
+        if ([string]::IsNullOrWhiteSpace([string]$script:LastUserInput)) {
+            Write-Host "`n[Nothing to retry yet in this session]" -ForegroundColor Yellow
+        } else {
+            $script:PendingInput = [string]$script:LastUserInput
+            Write-Host "`n[Retrying the previous request]" -ForegroundColor DarkCyan
+            $script:LastExitCode = 0
+        }
         continue
     }
 
@@ -5518,6 +5612,13 @@ while ($true) {
             $script:SessionPromptTokens = [int]$script:SessionPromptTokens + [int]$turnPromptTokens
             $script:SessionCompletionTokens = [int]$script:SessionCompletionTokens + [int]$turnCompletionTokens
             $script:SessionTurns = [int]$script:SessionTurns + 1
+            if ([bool]$MIRA_AUTOSAVE) {
+                try {
+                    if (Get-Command Save-GemmaSession -ErrorAction SilentlyContinue) {
+                        [void](Save-GemmaSession -Path (Join-Path ([string]$MIRA_SESSIONS_DIR) '_autosave.json') -History $Contents)
+                    }
+                } catch { }
+            }
             $modelTurn = @{ role = "model"; parts = @( @{ text = $reply } ) }
             [void]$Contents.Add($modelTurn)
             # Message history repair (Task 8): guarantee every announced tool call has a
