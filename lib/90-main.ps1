@@ -521,14 +521,13 @@ while ($true) {
         if (-not $sessionName) { $sessionName = Get-Date -Format 'yyMMddHHmm' }
         $fileName = if ($sessionName.EndsWith(".json")) { $sessionName } else { "$sessionName.json" }
 
-        $sessionData = @{
-            Version     = 2
-            ExportedAt  = (Get-Date).ToString('o')
-            SessionName = "Mira"
-            Contents    = $Contents
-        }
-        [void](Save-GemmaTextFile -Path $fileName -Content ($sessionData | ConvertTo-Json -Depth 10))
-        Write-Host "`n[Session saved to $fileName]" -ForegroundColor Green
+        # Same writer as autosave, so an exported session has the same shape as the one
+        # -Resume loads: Version 2, the plan included, inline images replaced by a
+        # placeholder (a single image turn is megabytes of base64), and an atomic write.
+        # Hand-rolling the document here dropped the plan on export -> load, which is
+        # exactly the kind of drift one writer prevents.
+        $savedPath = Save-GemmaSession -Path $fileName -History $Contents -Plan ([string]$script:GemmaPlan)
+        Write-Host "`n[Session saved to $savedPath]" -ForegroundColor Green
         continue
     }
 
@@ -592,11 +591,11 @@ while ($true) {
         $commandToRun = $trimmedInput.Substring(1).Trim()
         Write-Host "`n[Executing local command: $commandToRun]" -ForegroundColor DarkYellow
         try {
+            # $MIRA_TOOL_TIMEOUT_SEC = 0 means no limit, same as the tools.
             $localTimeout = [int]$MIRA_TOOL_TIMEOUT_SEC
-            if ($localTimeout -le 0) { $localTimeout = 300 }
             $localResult = Invoke-GemmaToolProcess -Command $commandToRun -TimeoutSeconds $localTimeout
             $cmdOutput = [string]$localResult.output
-            if ([bool]$localResult.timed_out) { $cmdOutput += [Environment]::NewLine + "[killed after $($localTimeout)s - raise `$MIRA_TOOL_TIMEOUT_SEC if this was legitimate]" }
+            if ([bool]$localResult.timed_out) { $cmdOutput += [Environment]::NewLine + "[killed after $($localTimeout)s - raise `$MIRA_TOOL_TIMEOUT_SEC, or set it to 0 for no limit]" }
             if ([bool]$localResult.cancelled) { $cmdOutput += [Environment]::NewLine + '[cancelled by Ctrl+C]' }
             if ([string]::IsNullOrWhiteSpace($cmdOutput)) { $cmdOutput = '(no output)' }
             $cmdCap = [int]$MIRA_MAX_COMMAND_OUTPUT_CHARS

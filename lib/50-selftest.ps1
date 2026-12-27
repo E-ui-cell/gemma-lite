@@ -134,6 +134,29 @@ function Invoke-GemmaSelfTest {
         Test-One -Name 'Get-GemmaRecentTurnCount runs' -Ok $false -Detail $_.Exception.Message
     }
 
+    # ---- 5b. session snapshots survive the round trip
+    # .exportsession, autosave and -Resume share one writer. If it stops carrying the
+    # plan, or starts embedding base64 images, the failure shows up as a silently
+    # degraded resume, not as an error - so pin the document shape here.
+    $tmpSession = Join-Path ([IO.Path]::GetTempPath()) ('gemma_selftest_' + [guid]::NewGuid().ToString('N') + '.json')
+    try {
+        $probeHistory = @(
+            @{ role = 'user';  parts = @(@{ text = 'hello' }) },
+            @{ role = 'model'; parts = @(@{ inline_data = @{ mime_type = 'image/png'; data = 'QUJDREVGRw==' } }, @{ text = 'hi' }) }
+        )
+        $writtenPath = [string](Save-GemmaSession -Path $tmpSession -History $probeHistory -Plan '- step one')
+        $writtenRaw = [string](Get-Content -LiteralPath $writtenPath -Raw -Encoding UTF8)
+        $writtenDoc = $writtenRaw | ConvertFrom-Json
+        Test-One -Name 'session snapshot is version 2' -Ok ([int]$writtenDoc.Version -eq 2) -Detail ([string]$writtenDoc.Version)
+        Test-One -Name 'session snapshot keeps the plan' -Ok (([string]$writtenDoc.Plan) -eq '- step one') -Detail ([string]$writtenDoc.Plan)
+        Test-One -Name 'session snapshot keeps every turn' -Ok (@($writtenDoc.Contents).Count -eq 2) -Detail ([string]@($writtenDoc.Contents).Count)
+        Test-One -Name 'session snapshot replaces inline images with a placeholder' -Ok ((-not ($writtenRaw -match 'QUJDREVGRw')) -and ($writtenRaw -match 'image omitted'))
+    } catch {
+        Test-One -Name 'session snapshot round trip runs' -Ok $false -Detail $_.Exception.Message
+    } finally {
+        try { if (Test-Path -LiteralPath $tmpSession) { Remove-Item -LiteralPath $tmpSession -Force } } catch { }
+    }
+
     # ---- 6. tool transcript rendering
     try {
         $brief = [string](Format-GemmaToolArgsBrief -ToolArgs @{ path = 'notes.txt'; line_count = 5 })
