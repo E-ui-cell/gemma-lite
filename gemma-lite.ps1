@@ -145,6 +145,8 @@ $MIRA_PROTECTED_PATHS = $true               # refuse file-tool writes into syste
 $MIRA_CONFIG_FILE = $(if ($env:GEMMA_CONFIG) { $env:GEMMA_CONFIG } else { Join-Path (Join-Path $HOME '.gemma') 'config.json' })
 $MIRA_SESSIONS_DIR = Join-Path (Join-Path $HOME '.gemma') 'sessions'
 $MIRA_AUTOSAVE = $true                      # save the conversation after every completed turn
+$MIRA_SCREENSHOT_MAX_DIMEN = 1600           # longest edge of a screenshot; bigger captures are downscaled (0 = no limit)
+$MIRA_SCREENSHOT_FOREGROUND = $false        # capture only the foreground window instead of the whole screen
 
 $MIRA_TOOL_MEMORY_MAX_BYTES = 200000        # Tool outputs above this are offloaded to disk; only a summary stays in context
 $MIRA_TOOL_MEMORY_DIR = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'MiraToolMemory'
@@ -4698,18 +4700,78 @@ while ($true) {
     # Captures the primary screen (or a region) at native resolution, in memory only,
     # and returns the image inline for the CURRENT turn. Nothing is written to disk.
     # ===========================================================================
+    if (-not ('GemmaNativeWindowsDpi' -as [type])) {
+        try {
+            Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class GemmaNativeWindowsDpi {
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+    [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+}
+'@ -ErrorAction Stop
+        } catch { }
+    }
+    # Bounding box of the foreground window, or $null when there is none.
+    function GetForegroundWindowRect {
+        try {
+            $h = [GemmaNativeWindowsDpi]::GetForegroundWindow()
+            if ($h -eq [IntPtr]::Zero) { return $null }
+            $r = New-Object GemmaNativeWindowsDpi+RECT
+            if (-not [GemmaNativeWindowsDpi]::GetWindowRect($h, [ref]$r)) { return $null }
+            return [pscustomobject]@{
+                X      = [int]$r.Left
+                Y      = [int]$r.Top
+                Width  = [int]($r.Right - $r.Left)
+                Height = [int]($r.Bottom - $r.Top)
+            }
+        } catch { return $null }
+    }
+
     function Invoke-GemmaScreenshotTool {
         param([int]$Width = 0, [int]$Height = 0, [int]$X = 0, [int]$Y = 0)
         try {
             Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
             Add-Type -AssemblyName System.Drawing -ErrorAction Stop
+            # DPI-aware capture: a scaled session would otherwise return a blurry,
+            # wrong-sized image (EXEC-J5).
+            try { [void][GemmaNativeWindowsDpi]::SetProcessDPIAware() } catch { }
             $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
             $capX = $X; $capY = $Y; $capW = $Width; $capH = $Height
-            if ($capW -le 0 -or $capH -le 0) { $capX = $bounds.X; $capY = $bounds.Y; $capW = $bounds.Width; $capH = $bounds.Height }
+            if ($capW -le 0 -or $capH -le 0) {
+                if ([bool]$MIRA_SCREENSHOT_FOREGROUND -and (Get-Command Initialize-GemmaNativeWindows -ErrorAction SilentlyContinue)) {
+                    # Foreground window instead of the whole desktop.
+                    try {
+                        Initialize-GemmaNativeWindows
+                        $fg = GetForegroundWindowRect
+                        if ($null -ne $fg -and $fg.Width -gt 0 -and $fg.Height -gt 0) {
+                            $capX = $fg.X; $capY = $fg.Y; $capW = $fg.Width; $capH = $fg.Height
+                        }
+                    } catch { }
+                }
+                if ($capW -le 0 -or $capH -le 0) { $capX = $bounds.X; $capY = $bounds.Y; $capW = $bounds.Width; $capH = $bounds.Height }
+            }
             $bmp = New-Object System.Drawing.Bitmap($capW, $capH)
             $gfx = [System.Drawing.Graphics]::FromImage($bmp)
             $gfx.CopyFromScreen($capX, $capY, 0, 0, $bmp.Size)
             $gfx.Dispose()
+            # Downscale oversized captures: a 4K grab is megabytes of base64 for
+            # text the model has to read back.
+            $maxDimen = [int]$MIRA_SCREENSHOT_MAX_DIMEN
+            if ($maxDimen -gt 0 -and ($bmp.Width -gt $maxDimen -or $bmp.Height -gt $maxDimen)) {
+                $scale = [Math]::Min($maxDimen / $bmp.Width, $maxDimen / $bmp.Height)
+                $newW = [Math]::Max(1, [int][Math]::Round($bmp.Width * $scale))
+                $newH = [Math]::Max(1, [int][Math]::Round($bmp.Height * $scale))
+                $scaled = New-Object System.Drawing.Bitmap($newW, $newH)
+                $sg = [System.Drawing.Graphics]::FromImage($scaled)
+                $sg.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+                $sg.DrawImage($bmp, 0, 0, $newW, $newH)
+                $sg.Dispose()
+                $bmp.Dispose()
+                $bmp = $scaled
+            }
             $outW = $bmp.Width; $outH = $bmp.Height
             # Encode as PNG (lossless, best for screenshots). No re-encoding.
             $ms = New-Object System.IO.MemoryStream
