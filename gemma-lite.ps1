@@ -1393,6 +1393,7 @@ function Invoke-GemmaAntigravityStream {
     $groundingMeta = $null
     $script:_agyPrintedAnswer = $false
     $script:_agyPrintedReason = $false
+    $script:_agyThoughtSignature = $null
     $script:_agyLastPartWasThought = $false
 
     # --- Streaming buffer state (JSON-array fallback mode) ---
@@ -1444,6 +1445,13 @@ function Invoke-GemmaAntigravityStream {
                 # --- Reasoning / thinking tokens: live DarkGray render ---
                 # Gated by .verbose: Antigravity/Gemini thoughts only render live when
                 # verbose is ON (.verbose off hides them; NVIDIA is never gated).
+                if ([string]::IsNullOrWhiteSpace([string]$script:_agyThoughtSignature)) {
+                    $tsSig = $null
+                    if ($part -is [System.Collections.IDictionary]) {
+                        if ($part.Contains('thoughtSignature')) { $tsSig = [string]$part['thoughtSignature'] }
+                    } elseif ($null -ne $part.PSObject.Properties['thoughtSignature']) { $tsSig = [string]$part.thoughtSignature }
+                    if (-not [string]::IsNullOrWhiteSpace($tsSig)) { $script:_agyThoughtSignature = $tsSig }
+                }
                 if (-not [string]::IsNullOrWhiteSpace([string]$part.text)) {
                     if ([bool]$script:VerboseOutput) { Show-GemmaThoughtTicker -Text ([string]$part.text) }
                     [void]$script:_agyReason.Append([string]$part.text)
@@ -1596,7 +1604,13 @@ function Invoke-GemmaAntigravityStream {
     $answerText = $script:_agyAnswer.ToString()
 
     $parts = New-Object System.Collections.Generic.List[object]
-    if ($reasonText) { [void]$parts.Add(@{ text = $reasonText; thought = $true }) }
+    if ($reasonText) {
+        $thoughtPart = @{ text = $reasonText; thought = $true }
+        # AGE-J11: Gemini 3 expects the thinking signature to come back with the
+        # thought it belongs to, otherwise the reasoning chain is silently reset.
+        if (-not [string]::IsNullOrWhiteSpace([string]$script:_agyThoughtSignature)) { $thoughtPart.thoughtSignature = [string]$script:_agyThoughtSignature }
+        [void]$parts.Add($thoughtPart)
+    }
     if ($answerText) { [void]$parts.Add(@{ text = $answerText }) }
     foreach ($fcRec in $script:_agyCalls) {
         $fcOut = @{}
