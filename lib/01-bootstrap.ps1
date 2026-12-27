@@ -30,7 +30,7 @@ $script:LastAnswer = ''
 $script:LastError = ''
 $script:LastFailureKind = ''
 # Bumped whenever behaviour changes, so a run against a stale checkout is obvious.
-$script:GemmaBuildTag = 'r2026-12-27.8'
+$script:GemmaBuildTag = 'r2026-12-27.9'
 $script:LastToolRounds = 0
 $script:LastStarted = Get-Date
 $script:LastExitCode = 0
@@ -141,6 +141,7 @@ $MIRA_UNTRUSTED_ENVELOPE = $true            # wrap tool output in untrusted-data
 $MIRA_INJECTION_WARN = $true                # flag instruction-shaped text inside tool output (SEC-J3)
 $MIRA_STREAM_RETRY_ATTEMPTS = 2             # stream attempt budget for 429/503; 1 disables the retry
 $MIRA_STREAM_RETRY_BASE_MS = 2000           # first backoff; doubled per attempt, capped at 30s
+$MIRA_DRY_RUN_SHOW_PAYLOAD = $false         # -DryRun also dumps the first 4 KB of JSON
 $MIRA_PROTECTED_PATHS = $true               # refuse file-tool writes into system/secret locations (SEC-J5)
 $MIRA_READ_ONLY = $false                    # deny write/exec/screen tools entirely; toggle at runtime with .readonly
 

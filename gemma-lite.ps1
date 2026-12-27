@@ -12,6 +12,8 @@ param(
     # (or -Model provider:model). They beat the configured defaults, nothing else.
     [string]$Model,
     [string]$Provider,
+    # Build the request, print what it would send, and exit without calling the API.
+    [switch]$DryRun,
     [Parameter(ValueFromRemainingArguments = $true)][string[]]$RemainingArgs
 )
 
@@ -24,6 +26,7 @@ param(
 $script:SelfTestRequested = [bool]$SelfTest
 $script:CliModel = [string]$Model
 $script:CliProvider = [string]$Provider
+$script:DryRunRequested = [bool]$DryRun
 $script:GemmaRoot = $PSScriptRoot
 if ([string]::IsNullOrWhiteSpace([string]$script:GemmaRoot)) { $script:GemmaRoot = (Get-Location).ProviderPath }
 $script:GemmaLibModules = @(

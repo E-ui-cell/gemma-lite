@@ -1062,6 +1062,48 @@ public static class GemmaNativeWindowsDpi {
             $requestHeaders = @{ "x-goog-api-key" = $API_KEY }
         }
 
+        # -DryRun: the payload is already built and serialised at this point, so
+        # everything that can break offline (contents shape, tool schema, media
+        # conversion, JSON depth) has already happened. Describe it and stop.
+        if ($script:DryRunRequested) {
+            $dryTurns = @($Contents).Count
+            $dryTools = 0
+            try { if ($null -ne $payloadObj.tools) { $dryTools = @($payloadObj.tools).Count } } catch { }
+            $dryImages = 0
+            try {
+                foreach ($dt in @($Contents)) {
+                    foreach ($dp in @($dt.parts)) { if ($null -ne $dp -and $null -ne $dp.inline_data) { $dryImages++ } }
+                }
+            } catch { }
+            Write-Host ''
+            Write-Host '[DryRun] request built, nothing sent' -ForegroundColor Cyan
+            Write-Host ("  provider : {0}" -f [string]$script:Provider) -ForegroundColor Gray
+            Write-Host ("  model    : {0}" -f [string]$script:MODEL) -ForegroundColor Gray
+            Write-Host ("  transport: {0}" -f $(if ([bool]$script:EnableStreaming) { 'streaming' } else { 'blocking' })) -ForegroundColor Gray
+            Write-Host ("  turns    : {0}   inline images: {1}   tools declared: {2}" -f $dryTurns, $dryImages, $dryTools) -ForegroundColor Gray
+            Write-Host ("  payload  : {0:N1} KB" -f ($jsonPayload.Length / 1KB)) -ForegroundColor Gray
+            $dryUrl = [string]$url
+            Write-Host ("  endpoint : {0}" -f ($dryUrl -replace '([?&]key=)[^&]*', '$1<redacted>')) -ForegroundColor Gray
+            $dryProblems = @()
+            try { $dryProblems = @(Assert-GemmaHistory -History $Contents) } catch { }
+            if ($dryProblems.Count -gt 0) {
+                Write-Host ("  transcript: {0} invariant violation(s)" -f $dryProblems.Count) -ForegroundColor Yellow
+                foreach ($dp2 in ($dryProblems | Select-Object -First 5)) { Write-Host ('    - ' + [string]$dp2) -ForegroundColor DarkYellow }
+            } else {
+                Write-Host '  transcript: clean' -ForegroundColor DarkGray
+            }
+            if ([bool]$MIRA_DRY_RUN_SHOW_PAYLOAD) {
+                Write-Host ''
+                Write-Host ($jsonPayload.Substring(0, [Math]::Min(4000, $jsonPayload.Length))) -ForegroundColor DarkGray
+                if ($jsonPayload.Length -gt 4000) { Write-Host ('  ... ' + ($jsonPayload.Length - 4000) + ' more char(s)') -ForegroundColor DarkGray }
+            }
+            Write-Host ''
+            $script:LastExitCode = 0
+            if ($script:OneShot) { $script:OneShotCompleted = $true }
+            $script:DryRunRequested = $false   # report once, not once per tool round
+            break
+        }
+
         $oldTreatControlCAsInput = $null
         $runspace = $null
         $powershell = $null
