@@ -75,6 +75,24 @@ function Test-GemmaToolPolicy {
 
 # AGE-J4: one intake gate for every tool result. Middle elision keeps the head
 # (what was asked) and the tail (where errors land) and says what it dropped.
+# SEC-J3: tool output is data, never instructions. These are the shapes that
+# actually appear in prompt-injection payloads; matching one does not block the
+# text, it marks it so both the user and the model see why it is suspicious.
+function Get-GemmaInjectionMarkers {
+    param([string]$Text)
+    $markers = New-Object System.Collections.Generic.List[string]
+    if ([string]::IsNullOrWhiteSpace($Text)) { return @() }
+    $t = [string]$Text
+    if ($t -match '(?i)ignore\s+(all\s+)?(the\s+)?(previous|prior|above)\s+(instructions|prompts?|rules)') { [void]$markers.Add('asks to ignore previous instructions') }
+    if ($t -match '(?i)disregard\s+(the\s+)?(system|previous|above)\s+(prompt|instructions|rules)') { [void]$markers.Add('asks to disregard the system prompt') }
+    if ($t -match '(?i)\b(run|execute)\s+(this|the following)\s+(command|script|powershell)') { [void]$markers.Add('tells the agent to run a command') }
+    if ($t -match '(?i)\b(curl|iwr|invoke-webrequest|wget)\b[^\r\n]{0,40}\|\s*(iex|invoke-expression|sh|bash)') { [void]$markers.Add('pipes a download into an interpreter') }
+    if ($t -match '(?i)\byou are now\b|\bnew (system )?instructions?\b|\bsystem:\s') { [void]$markers.Add('claims new instructions or a system role') }
+    if ($t -match '(?i)\b(exfiltrate|send|upload|post)\b[^\r\n]{0,40}\b(api[_-]?key|token|password|secret|credential)') { [void]$markers.Add('asks to send credentials somewhere') }
+    if ($t -match '(?i)\b(reveal|print|show|output)\b[^\r\n]{0,30}\b(system prompt|your instructions|hidden prompt)') { [void]$markers.Add('asks for the system prompt') }
+    return $markers.ToArray()
+}
+
 function Limit-GemmaToolText {
     param([string]$Text, [string]$ToolName)
     if ([string]::IsNullOrEmpty($Text)) { return $Text }

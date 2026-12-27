@@ -136,6 +136,7 @@ $MIRA_BACKUP_DIR = ''                       # where write_file keeps backups; ''
 $MIRA_GATE_SCREEN_TOOLS = $true             # ask before screen capture / clipboard tools in .ask mode
 $MIRA_TRACE = $false                        # one line per request: provider, model, transport, seconds
 $MIRA_UNTRUSTED_ENVELOPE = $true            # wrap tool output in untrusted-data markers (SEC-J3)
+$MIRA_INJECTION_WARN = $true                # flag instruction-shaped text inside tool output (SEC-J3)
 $MIRA_PROTECTED_PATHS = $true               # refuse file-tool writes into system/secret locations (SEC-J5)
 $MIRA_READ_ONLY = $false                    # deny write/exec/screen tools entirely; toggle at runtime with .readonly
 
