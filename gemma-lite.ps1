@@ -1684,9 +1684,57 @@ function Invoke-GemmaPowerShellTool {
         $script:InApprovedPowerShellTool = $true
         $ProgressPreference = 'SilentlyContinue'
         $InformationPreference = 'SilentlyContinue'
+        # $LASTEXITCODE is only set by native commands, so a stale value from an
+        # earlier tool call would make the model chase a failure that never
+        # happened. Reset it for the run and put it back afterwards.
+        $previousExitCode = $global:LASTEXITCODE
+        $global:LASTEXITCODE = $null
+        $commandWatch = [Diagnostics.Stopwatch]::StartNew()
         $output = Invoke-Expression $Command *>&1 | Out-String -Width $MIRA_POWERSHELL_OUTPUT_WIDTH
-        if ($output.Length -gt $MIRA_MAX_POWERSHELL_OUTPUT_CHARS) { $output = $output.Substring(0,$MIRA_MAX_POWERSHELL_OUTPUT_CHARS) + "`n[PowerShell output truncated]" }
-        return @{ approved=$true; output=$output; current_location=(Get-Location).Path }
+        $commandWatch.Stop()
+        $commandExitCode = $global:LASTEXITCODE
+        $global:LASTEXITCODE = $previousExitCode
+        if ($null -eq $output) { $output = '' }
+
+        # Exit status and duration belong in the transcript: without them the
+        # model cannot tell "quiet because it worked" from "quiet because it
+        # failed", and a slow step looks like a fast one.
+        $statusBits = New-Object System.Collections.Generic.List[string]
+        $notable = $false
+        if ($null -ne $commandExitCode) {
+            [void]$statusBits.Add("exit code $commandExitCode")
+            if ([int]$commandExitCode -ne 0) { $notable = $true }
+        }
+        if ($commandWatch.Elapsed.TotalSeconds -ge 10) {
+            [void]$statusBits.Add(([string][Math]::Round($commandWatch.Elapsed.TotalSeconds,1)) + 's')
+            $notable = $true
+        }
+        if ($notable) { $output = $output + [Environment]::NewLine + '[run_powershell: ' + ($statusBits -join ', ') + ']' }
+
+        # Oversized output goes to tool memory first, so get_tool_output can page
+        # all of it back. Only when offloading is unavailable do we squeeze it
+        # into a head+tail window: keeping the tail matters, because that is where
+        # compiler errors and stack traces end up.
+        $offloadSummary = $null
+        if ($output.Length -gt $MIRA_MAX_POWERSHELL_OUTPUT_CHARS) {
+            if (Get-Command Save-GemmaToolOutput -ErrorAction SilentlyContinue) {
+                $offloadSummary = Save-GemmaToolOutput -Name 'run_powershell' -Output $output
+            }
+        }
+        if ($offloadSummary) {
+            $output = $offloadSummary
+        } elseif ($output.Length -gt $MIRA_MAX_POWERSHELL_OUTPUT_CHARS) {
+            $budget = [int]$MIRA_MAX_POWERSHELL_OUTPUT_CHARS
+            $headLen = [int][Math]::Floor($budget * 0.7)
+            $tailLen = [Math]::Max(0, $budget - $headLen)
+            if ($output.Length -gt ($headLen + $tailLen)) {
+                $dropped = $output.Length - $headLen - $tailLen
+                $output = $output.Substring(0, $headLen) +
+                    [Environment]::NewLine + "[... $dropped characters omitted; raise `$MIRA_MAX_POWERSHELL_OUTPUT_CHARS to keep more ...]" + [Environment]::NewLine +
+                    $output.Substring($output.Length - $tailLen)
+            }
+        }
+        return @{ approved=$true; output=$output; exit_code=$commandExitCode; current_location=(Get-Location).Path }
     } catch { return @{ approved=$true; error=$_.Exception.Message } }
     finally {
         $ProgressPreference = $previousProgressPreference
