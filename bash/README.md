@@ -36,6 +36,27 @@ export MIRA_API_KEY=...                 # or NVIDIA_API_KEY / GEMINI_API
 ./bash/tests/smoke.sh                   # end-to-end against the mock provider
 ```
 
+## Consoles that are not ptys (Git Bash, cmd, Clink, some Android terminals)
+
+Two things were wrong for these, both found by looking at a screenshot rather than by reasoning:
+
+- **Colour was decided by `isatty()`.** A Windows console *is* a tty and does not process
+  ANSI, so the escape bytes appear as literal `←[2m` in the middle of the answer. Colour is
+  now a platform judgement: `auto` is **off** on MSYS/Cygwin/`Windows_NT`, on dumb or missing
+  `TERM`, and on `NO_COLOR`; on everywhere else in a tty it is on.
+
+  ```
+  .color on        # or GEMMA_COLOR=1 when starting
+  .color off
+  .color           # what it currently is, and why it might be off
+  ```
+
+- **Reasoning was streamed to stderr while the answer went to stdout.** On a real pty that
+  looks fine. On a console without one the streams interleave mid-word and the answer arrives
+  one token per line. The reader now writes one stream, in order: the answer as it arrives,
+  then the reasoning as a single block (`[thoughts] ...`, dimmed only when colour is on).
+  `MIRA_SHOW_REASONING=0` drops it entirely.
+
 ## On Android (Termux)
 
 ```bash
@@ -71,7 +92,7 @@ The state directory defaults to `~/.gemma/bash` inside Termux's private home; se
 | read_file, read_files, write_file, edit_file, grep, glob | **ported** | `edit_file` refuses a non-unique match rather than guessing |
 | run_powershell | **became `run_shell`** | bounded child with timeout and a real exit code |
 | get_current_datetime | **ported** | |
-| `.help`, `.model`, `.models`, `.tools`, `.stats`, `.debug`, `.sse`, `.effort`, `.auto/.ask`, `.retry`, `.clear`, `.save` | **ported** | `.models` cached on disk with a TTL |
+| `.help`, `.model`, `.models`, `.tools`, `.stats`, `.debug`, `.doctor`, `.color`, `.sse`, `.effort`, `.auto/.ask`, `.retry`, `.clear`, `.save` | **ported** | `.models` cached on disk with a TTL |
 | session document, `--resume`, repair pass | **ported** | repair drops orphan tool results and stubs unanswered calls |
 | env knobs (`MIRA_*`) | **ported** | bash reads the environment, so overrides are the same names |
 | gemini / antigravity provider | **not ported** | refuses with a message naming the alternative |
@@ -96,7 +117,8 @@ blocking answers, the tool loop (the tool result really reaches the provider), t
 repair, the idle budget being named, an exec tool being refused with no terminal — proven
 by the canary file the refused command would have created never appearing.
 
-27 checks in the smoke run (including six portability guards), 21 in `--self-test`,
+34 checks in the smoke run (six portability guards, seven rendering checks), 21 in
+`--self-test`,
 no network, no key. The smoke suite also passes with a minimal `PATH` containing only
 bash, curl and python3 plus core utilities — which is the closest thing to a
 Termux boot this sandbox can emulate.

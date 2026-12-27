@@ -59,11 +59,33 @@ SYSTEM_PROMPT=${MIRA_SYSTEM_PROMPT:-"You are a careful assistant. Speak short an
 # ------------------------------------------------------------------------------
 # SMALL HELPERS
 # ------------------------------------------------------------------------------
-if [[ -t 1 && -z ${NO_COLOR:-} ]]; then
-    C_DIM=$'\033[2m'; C_CYAN=$'\033[36m'; C_YEL=$'\033[33m'; C_RED=$'\033[31m'; C_OFF=$'\033[0m'
-else
-    C_DIM=""; C_CYAN=""; C_YEL=""; C_RED=""; C_OFF=""
-fi
+GEMMA_COLOR=${GEMMA_COLOR:-auto}
+COLOUR=0
+set_colours() {
+    case $1 in
+        on|1|yes|always) COLOUR=1 ;;
+        off|0|no|never) COLOUR=0 ;;
+        *)
+            # auto: off wherever an escape sequence is a gamble. A Windows console is a
+            # tty and does not process ANSI, so the bytes show up as "\u2190[2m" in the
+            # middle of the answer. MSYS/Cygwin may or may not translate them depending on
+            # how bash was launched, so the safe default there is off - GEMMA_COLOR=1 is
+            # one line away for mintty users.
+            COLOUR=0
+            if [[ -t 1 && -t 2 && -z ${NO_COLOR:-} && -n ${TERM:-} && ${TERM:-} != dumb ]]; then
+                COLOUR=1
+                case ${OSTYPE:-} in msys*|cygwin*|win32*) COLOUR=0 ;; esac
+                [[ ${OS:-} == Windows_NT ]] && COLOUR=0
+            fi
+            ;;
+    esac
+    if (( COLOUR )); then
+        C_DIM=$'\033[2m'; C_CYAN=$'\033[36m'; C_YEL=$'\033[33m'; C_RED=$'\033[31m'; C_OFF=$'\033[0m'
+    else
+        C_DIM=""; C_CYAN=""; C_YEL=""; C_RED=""; C_OFF=""
+    fi
+}
+set_colours "$GEMMA_COLOR"
 
 dim() { printf '%s%s%s\n' "$C_DIM" "$*" "$C_OFF"; }
 warn() { printf '%s%s%s\n' "$C_YEL" "$*" "$C_OFF" >&2; }
@@ -73,6 +95,12 @@ die() { fail "$*"; exit 1; }
 platform_name() {
     if [[ -n ${TERMUX_VERSION:-} || -d /data/data/com.termux ]]; then
         printf 'Termux (Android)'
+    elif [[ ${OSTYPE:-} == msys* || ${OS:-} == Windows_NT ]]; then
+        # Git Bash / MinGW. This is the console where ANSI is a gamble, so it is named
+        # rather than collapsed into "Linux": the user needs to know why colour is off.
+        printf 'Windows (Git Bash / MinGW)'
+    elif [[ ${OSTYPE:-} == cygwin* ]]; then
+        printf 'Windows (Cygwin)'
     elif [[ $(uname -s 2>/dev/null) == Darwin ]]; then
         printf 'macOS'
     elif [[ $(uname -s 2>/dev/null) == Linux ]]; then
@@ -92,6 +120,10 @@ pkg_hint() {
         printf 'sudo dnf install %s' "$1"
     elif command -v brew >/dev/null 2>&1; then
         printf 'brew install %s' "$1"
+    elif command -v winget >/dev/null 2>&1; then
+        printf 'winget install %s' "$1"
+    elif command -v scoop >/dev/null 2>&1; then
+        printf 'scoop install %s' "$1"
     else
         printf 'install %s' "$1"
     fi
@@ -144,6 +176,7 @@ read -r -d '' CMD_TABLE <<'TABLE'
 .auto||stop asking before writes and shell commands
 .ask||ask again before writes and shell commands
 .stats||session size and token estimate
+.color|on|off|auto|ANSI colour; auto is off on Windows consoles that do not process it
 .doctor||check the environment: platform, tools, key, state directory
 .debug||what this build knows about itself and its last request
 .retry||send the previous request again
@@ -278,6 +311,18 @@ c_ask() { AUTOPILOT=0; dim "[permission] ask"; }
 
 c_stats() { "$PY" "$PAYLOAD" stats --path "$SESSION"; }
 
+c_color() {
+    case ${1:-} in
+        on|off|auto) set_colours "$1"; GEMMA_COLOR=$1 ;;
+        '') ;;
+        *) die "usage: .color on|off|auto" ;;
+    esac
+    # Always the same sentence: a diagnostic that answers differently depending on
+    # whether you passed an argument is a diagnostic you cannot script.
+    printf 'colour: %s (mode %s)  - if escape codes show up as text, .color off\n' \
+        "$([[ $COLOUR == 1 ]] && echo on || echo off)" "$GEMMA_COLOR"
+}
+
 c_doctor() {
     # `.doctor` exists because "it does not work" is unanswerable over a chat window, and
     # on a phone the usual cause is a missing package, not a bug.
@@ -305,6 +350,7 @@ c_doctor() {
         printf '  writable   : NO - set GEMMA_STATE_DIR to a directory you own\n'
         problems=1
     fi
+    printf '  colour     : %s (%s; .color on|off)\n' "$([[ $COLOUR == 1 ]] && echo on || echo off)" "$GEMMA_COLOR"
     printf '  provider   : %s\n' "$PROVIDER"
     printf '  api base   : %s\n' "$(api_base || echo '(unset)')"
     local key source="none"
@@ -606,7 +652,8 @@ stream_call() {
         -D "$headers" \
         "${auth[@]}" -H 'Content-Type: application/json' --data-binary "@$STATE_DIR/last_body.json" \
         "$base/chat/completions" 2>"$STATE_DIR/last_curl_err.txt" \
-        | "$PY" "$STREAMF" --events "$events" --live 1
+        | "$PY" "$STREAMF" --events "$events" --live 1 --colour "$COLOUR" \
+            --show-reasoning "${MIRA_SHOW_REASONING:-1}"
     local rc=${PIPESTATUS[0]} filter_rc=${PIPESTATUS[1]}
     explain_curl "$rc" || return 1
     local status

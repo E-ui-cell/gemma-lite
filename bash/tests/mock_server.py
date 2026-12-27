@@ -115,6 +115,23 @@ class Handler(BaseHTTPRequestHandler):
                                               "function": {"name": name, "arguments": arguments}}]}}]})
             return
 
+        # No has_tool_result guard here: a reasoning turn is not a tool round, and the
+        # guard made this branch unreachable once the session already had a tool result.
+        if "THINK" in prompt:
+            # A reasoning model: thoughts stream first and are not part of the answer.
+            if streaming:
+                self._sse_head()
+                self._sse({"choices": [{"index": 0, "delta": {"reasoning_content": "thinking about it\n"}}]})
+                self._sse({"choices": [{"index": 0, "delta": {"reasoning_content": "still thinking"}}]})
+                self._sse({"choices": [{"index": 0, "delta": {"content": "answer text"}}]})
+                self._sse({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+                return
+            self._json(200, {"choices": [{"finish_reason": "stop", "message": {
+                "content": "answer text", "reasoning_content": "thinking about it"}}]})
+            return
+
         if has_tool_result(messages):
             text = "all done"
         else:

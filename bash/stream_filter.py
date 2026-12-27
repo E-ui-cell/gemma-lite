@@ -2,11 +2,16 @@
 """Read an OpenAI-style SSE stream, print the answer as it arrives, and leave a
 normalised event document behind.
 
-Why a process and not a bash loop: a `while read` loop that shells out to python
-per line costs a fork per token. One reader, one fork for the whole stream. It also
-means the budget that fired can be reported by name instead of as a bare curl exit
-code - the failure mode that makes "the model is thinking" indistinguishable from
-"the stream died".
+Two hard-won rules live in here:
+
+1. Everything goes to stdout, in order. Streaming the answer to stdout while
+   writing the model's reasoning to stderr looks fine on a real pty and becomes
+   unreadable on a console that is not one (Windows conhost, Clink, an Android
+   terminal): the two streams interleave mid-line. So reasoning is buffered and
+   printed once, after the answer.
+2. Colour is decided by the caller, never guessed from isatty(). A Windows console
+   is a tty and still does not process ANSI, so "it is a tty" is not "it speaks
+   ANSI" - the escape bytes simply appear as text.
 """
 
 import argparse
@@ -17,15 +22,21 @@ DIM = "\033[2m"
 RESET = "\033[0m"
 
 
+def as_bool(text):
+    return str(text).strip().lower() in ("1", "true", "yes", "on")
+
+
 def main(argv):
     parser = argparse.ArgumentParser()
     parser.add_argument("--events", required=True)
     parser.add_argument("--live", default="1")
-    parser.add_argument("--label-default", default="thought")
+    parser.add_argument("--colour", default="0")
+    parser.add_argument("--show-reasoning", default="1")
     args = parser.parse_args(argv)
 
-    live = args.live not in ("0", "false", "no")
-    use_colour = sys.stdout.isatty() and sys.stderr.isatty()
+    live = as_bool(args.live)
+    colour = as_bool(args.colour)
+    show_reasoning = as_bool(args.show_reasoning)
 
     text_parts = []
     reasoning_parts = []
@@ -34,17 +45,14 @@ def main(argv):
     usage = {}
     chunks = 0
     saw_any = False
-    in_thought = False
+    printed_any = False
 
+    out = sys.stdout
     for raw in sys.stdin:
         line = raw.strip()
         if not line or line.startswith(":"):
             continue
-        if not line.startswith("data:"):
-            # Some gateways send bare JSON lines; treat them the same way.
-            payload = line
-        else:
-            payload = line[5:].strip()
+        payload = line[5:].strip() if line.startswith("data:") else line
         if payload == "[DONE]":
             break
         try:
@@ -62,18 +70,13 @@ def main(argv):
             reasoning = delta.get("reasoning_content") or delta.get("reasoning") or ""
             if reasoning:
                 reasoning_parts.append(reasoning)
-                if live and use_colour:
-                    sys.stderr.write(DIM + reasoning + RESET)
-                    sys.stderr.flush()
             content = delta.get("content") or ""
             if content:
-                if reasoning_parts and not in_thought and use_colour:
-                    sys.stderr.write("\n")
-                in_thought = False
                 text_parts.append(content)
                 if live:
-                    sys.stdout.write(content)
-                    sys.stdout.flush()
+                    out.write(content)
+                    out.flush()
+                    printed_any = True
             for call in delta.get("tool_calls") or []:
                 index = call.get("index", 0)
                 slot = calls.setdefault(index, {"id": "", "name": "", "arguments": ""})
@@ -85,10 +88,19 @@ def main(argv):
                 if function.get("arguments"):
                     slot["arguments"] += function["arguments"]
 
-    if live and sys.stdout.isatty():
-        sys.stdout.write("\n")
-    if live and reasoning_parts and use_colour:
-        sys.stderr.write("\n")
+    reasoning_text = "".join(reasoning_parts)
+    if show_reasoning and reasoning_text.strip() and live:
+        if printed_any:
+            out.write("\n")
+        block = reasoning_text.strip()
+        if colour:
+            out.write(DIM + block + RESET + "\n")
+        else:
+            # No escape codes to rely on: say what this is, in words.
+            out.write("[thoughts] " + block + "\n")
+    if printed_any and not text_parts[-1].endswith("\n"):
+        out.write("\n")
+    out.flush()
 
     ordered = []
     for index in sorted(calls):
@@ -103,7 +115,7 @@ def main(argv):
 
     document = {
         "text": "".join(text_parts),
-        "reasoning": "".join(reasoning_parts),
+        "reasoning": reasoning_text,
         "tool_calls": ordered,
         "finish_reason": finish_reason,
         "usage": usage,
@@ -113,11 +125,10 @@ def main(argv):
         json.dump(document, handle, ensure_ascii=False)
 
     if not saw_any:
-        # Silent on purpose: the caller knows whether curl failed, and can say which
-        # budget or layer died. Two messages for one failure reads as two failures.
+        # Silent on purpose: the caller knows whether curl failed and can name the
+        # budget or layer that died. Two messages for one failure reads as two failures.
         return 2
     if not document["text"] and not ordered and not document["reasoning"]:
-        sys.stderr.write("[stream] the stream ended without content or a tool call\n")
         return 3
     return 0
 

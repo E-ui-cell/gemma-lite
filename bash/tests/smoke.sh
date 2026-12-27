@@ -119,6 +119,23 @@ check "tool loop ends with the model's answer" test "${out: -8}" = "all done"
 check "the tool result reached the provider" grep -q "MARKER-42" "$LOG"
 check "the transcript keeps the tool result" grep -q "MARKER-42" "$GEMMA_STATE_DIR/session.json"
 
+# ---------------------------------------------------------------- rendering
+# Colour and reasoning placement, on a console that is not a pty: the answer must be
+# one stream, reasoning must land after it, and there must be no escape bytes at all
+# unless colour was asked for.
+out=$(GEMMA_COLOR=0 "$GEMMA" -p "THINK" 2>/dev/null)
+check "reasoning is labelled in words when colour is off" bash -c '[[ "$1" == *"[thoughts] thinking about it"* ]]' _ "$out"
+check "the answer comes before the reasoning" bash -c '[[ "$1" == "answer text"[[:space:]]*"[thoughts]"* ]]' _ "$out"
+check "no escape bytes anywhere with colour off" bash -c '! printf %s "$1" | od -An -c | grep -q "033"' _ "$out"
+check "no escape bytes in a plain answer" bash -c '! printf %s "$1" | od -An -c | grep -q "033"' _ "$("$GEMMA" -p "hi" 2>/dev/null)"
+out=$(GEMMA_COLOR=1 MIRA_SHOW_REASONING=1 "$GEMMA" -p "THINK" 2>/dev/null)
+check "colour on emits the dim sequence" bash -c 'printf %s "$1" | od -An -c | grep -q "033"' _ "$out"
+out=$(MIRA_SHOW_REASONING=0 "$GEMMA" -p "THINK" 2>/dev/null)
+check "reasoning can be switched off" bash -c '[[ "$1" == "answer text" ]]' _ "$out"
+check "windows consoles default to no colour" bash -c '
+out=$(OSTYPE=msys GEMMA_COLOR=auto "$1" -p .color 2>&1)
+[[ $out == *"colour: off"* ]]' _ "$GEMMA"
+
 # ---------------------------------------------------------------- budgets
 check_fails "idle budget is named, not guessed" "idle 1s" \
     env MIRA_STREAM_IDLE_SEC=1 "$GEMMA" -p "SILENT"
