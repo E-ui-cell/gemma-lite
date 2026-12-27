@@ -251,6 +251,18 @@ function Invoke-GemmaSelfTest {
         Test-One -Name 'tool profile selection runs' -Ok $false -Detail $_.Exception.Message
     }
 
+    # ---- 8d. environment overrides convert by the knob's own type
+    try {
+        Test-One -Name 'env: false means false' -Ok ((ConvertFrom-GemmaEnvValue -Raw 'false' -Current $true) -eq $false)
+        Test-One -Name 'env: 0 means false for a bool' -Ok ((ConvertFrom-GemmaEnvValue -Raw '0' -Current $true) -eq $false)
+        Test-One -Name 'env: true means true' -Ok ((ConvertFrom-GemmaEnvValue -Raw 'true' -Current $false) -eq $true)
+        Test-One -Name 'env: 300 stays an int' -Ok ((ConvertFrom-GemmaEnvValue -Raw '300' -Current 5) -eq 300)
+        Test-One -Name 'env: non-numeric is refused, not zeroed' -Ok ($null -eq (ConvertFrom-GemmaEnvValue -Raw 'abc' -Current 5))
+        Test-One -Name 'env: strings pass through' -Ok ((ConvertFrom-GemmaEnvValue -Raw 'C:\log.txt' -Current 'x') -eq 'C:\log.txt')
+    } catch {
+        Test-One -Name 'env override conversion runs' -Ok $false -Detail $_.Exception.Message
+    }
+
     # ---- 8c. the gate column tells the truth about each mode
     try {
         $savedPermission = [string]$script:ExecutionPermission

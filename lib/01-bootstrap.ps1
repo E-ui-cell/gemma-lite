@@ -30,7 +30,7 @@ $script:LastAnswer = ''
 $script:LastError = ''
 $script:LastFailureKind = ''
 # Bumped whenever behaviour changes, so a run against a stale checkout is obvious.
-$script:GemmaBuildTag = 'r2026-12-27.24'
+$script:GemmaBuildTag = 'r2026-12-27.25'
 $script:LastToolRounds = 0
 $script:LastStarted = Get-Date
 $script:LastExitCode = 0
@@ -223,6 +223,43 @@ try {
     }
 } catch {
     Write-Host ("[Config] could not read {0}: {1}" -f [string]$MIRA_CONFIG_FILE, $_.Exception.Message) -ForegroundColor Yellow
+}
+
+function ConvertFrom-GemmaEnvValue {
+    # Environment overrides arrive as strings, and PowerShell's own casts lie about two of the
+    # types this script uses: [bool]'false' is $true, and [int]'abc' is 0 (silently). So convert
+    # by the type the knob already has, and return $null when the text cannot mean that type -
+    # the caller then keeps the default instead of applying a nonsense value.
+    param([string]$Raw, $Current)
+    if ($null -eq $Raw) { return $null }
+    if ($Current -is [bool]) { return [bool]($Raw -match '^(1|true|yes|on)$') }
+    if ($Current -is [int]) {
+        $parsed = 0
+        if ([int]::TryParse($Raw.Trim(), [ref]$parsed)) { return $parsed }
+        return $null
+    }
+    return $Raw
+}
+
+# Environment overrides, applied after the config file so a one-off `set MIRA_X=...` in the
+# console beats the saved default. On Windows that is the obvious way to try a setting without
+# editing JSON, and before this it silently did nothing. Only names that already exist as knobs
+# are applied: a typo becomes a warning, never a variable nothing reads.
+$envAppliedKnobs = 0
+$envUnknownKnobs = New-Object System.Collections.Generic.List[string]
+try {
+    foreach ($envKnob in (Get-ChildItem Env: | Where-Object { $_.Name -match '^MIRA_[A-Z0-9_]+$' })) {
+        $envExisting = Get-Variable -Name $envKnob.Name -Scope Script -ErrorAction SilentlyContinue
+        if ($null -eq $envExisting) { [void]$envUnknownKnobs.Add([string]$envKnob.Name); continue }
+        $envRaw = [string]$envKnob.Value
+        $envCurrent = $envExisting.Value
+        $envTyped = ConvertFrom-GemmaEnvValue -Raw $envRaw -Current $envCurrent
+        if ($null -eq $envTyped) { [void]$envUnknownKnobs.Add([string]$envKnob.Name + ' (bad value)'); continue }
+        try { Set-Variable -Name $envKnob.Name -Value $envTyped -Scope Script -Force; $envAppliedKnobs++ } catch { }
+    }
+} catch { }
+if ($envAppliedKnobs -gt 0 -or $envUnknownKnobs.Count -gt 0) {
+    Write-Host ("[Env] {0} setting(s) applied{1}" -f $envAppliedKnobs, $(if ($envUnknownKnobs.Count -gt 0) { '; ignored unknown: ' + ($envUnknownKnobs -join ', ') } else { '' })) -ForegroundColor DarkGray
 }
 
 $MIRA_CONSOLE_TITLE = 'GEMMA CLI'
