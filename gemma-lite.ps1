@@ -88,6 +88,15 @@ $MIRA_MAX_SEARCH_OUTPUT_CHARS = 64000
 $MIRA_TOOL_OUTPUT_KEEP_COUNT = 6            # newest tool results sent verbatim
 $MIRA_TOOL_OUTPUT_KEEP_CHARS = 2000         # truncation budget for older tool results
 
+# How run_powershell executes a command.
+#   'process' = bounded child PowerShell: timeout, kill-tree, real exit code, and
+#               a runaway command can never take the CLI down with it. Cost: the
+#               child does not inherit functions/variables from the CLI session
+#               and 'cd' inside it does not persist (cwd is passed in instead).
+#   'inproc'  = the old Invoke-Expression behaviour, kept as an escape hatch.
+$MIRA_TOOL_ISOLATION = 'process'
+$MIRA_TOOL_TIMEOUT_SEC = 300                # kill a child tool command after this; 0 = no limit
+
 $MIRA_TOOL_MEMORY_MAX_BYTES = 200000        # Tool outputs above this are offloaded to disk; only a summary stays in context
 $MIRA_TOOL_MEMORY_DIR = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'MiraToolMemory'
 
@@ -1689,6 +1698,96 @@ function Show-GemmaThoughtTicker {
         [Console]::Write(("`r[" + $script:GemmaTickerBuf + (' ' * $pad)))
     }
 }
+# ==============================================================================
+# BOUNDED CHILD COMMAND RUNNER
+# Runs one model-supplied command in a throwaway PowerShell process so it can be
+# timed out, killed (including its child processes) and reported with a real exit
+# code. Kept deliberately dumb: no session state crosses the boundary.
+# ==============================================================================
+function Invoke-GemmaToolProcess {
+    param(
+        [Parameter(Mandatory = $true)][string]$Command,
+        [int]$TimeoutSeconds = 0
+    )
+    $tmpFile = Join-Path ([IO.Path]::GetTempPath()) ('gemma_cmd_' + [guid]::NewGuid().ToString('N') + '.ps1')
+    $proc = $null
+    try {
+        $lines = New-Object System.Collections.Generic.List[string]
+        # The child writes UTF-8 and decodes native tools as UTF-8, otherwise
+        # non-ASCII output comes back as mojibake on a 1252 code page.
+        [void]$lines.Add('$OutputEncoding = [Text.UTF8Encoding]::new($false)')
+        [void]$lines.Add('try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) } catch { }')
+        # Redirected hosts default to a narrow buffer, which wraps tables badly.
+        [void]$lines.Add('try { $__b = $Host.UI.RawUI.BufferSize; if ($__b.Width -lt 240) { $Host.UI.RawUI.BufferSize = [Management.Automation.Host.Size]::new(240, [Math]::Max(3000, $__b.Height)) } } catch { }')
+        [void]$lines.Add('$ProgressPreference = ''SilentlyContinue''')
+        [void]$lines.Add('$InformationPreference = ''SilentlyContinue''')
+        [void]$lines.Add($Command)
+        [void]$lines.Add('')
+        [void]$lines.Add('# --- gemma-lite wrapper: keep the native exit code visible to the parent ---')
+        [void]$lines.Add('if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }')
+        # BOM on purpose: PowerShell 5.1 reads a BOM-less file as ANSI.
+        [IO.File]::WriteAllText($tmpFile, ($lines -join [Environment]::NewLine), [Text.UTF8Encoding]::new($true))
+
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
+        $argLine = '-NoLogo -NoProfile -NonInteractive'
+        if ($PSVersionTable.PSEdition -eq 'Desktop') { $argLine += ' -ExecutionPolicy Bypass' }
+        $psi.Arguments = $argLine + ' -File "' + $tmpFile + '"'
+        try { $psi.WorkingDirectory = (Get-Location).ProviderPath } catch { }
+        if ([string]::IsNullOrWhiteSpace($psi.WorkingDirectory)) { try { $psi.WorkingDirectory = $env:SystemDrive + [IO.Path]::DirectorySeparatorChar } catch { } }
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.StandardOutputEncoding = [Text.UTF8Encoding]::new($false)
+        $psi.StandardErrorEncoding = [Text.UTF8Encoding]::new($false)
+        $psi.CreateNoWindow = $true
+        $proc = [Diagnostics.Process]::Start($psi)
+
+        # Read asynchronously or a chatty command deadlocks against a full pipe.
+        $outTask = $proc.StandardOutput.ReadToEndAsync()
+        $errTask = $proc.StandardError.ReadToEndAsync()
+
+        # Poll instead of WaitForExit(ms): a blocking wait ignores Ctrl+C until the
+        # command ends on its own, which is exactly the case we are trying to fix.
+        $timedOut = $false
+        $cancelled = $false
+        $waitWatch = [Diagnostics.Stopwatch]::StartNew()
+        $limitMs = if ($TimeoutSeconds -gt 0) { $TimeoutSeconds * 1000 } else { -1 }
+        while (-not $proc.HasExited) {
+            if (Test-GemmaCancelKey) { $cancelled = $true; break }
+            if ($limitMs -gt 0 -and $waitWatch.ElapsedMilliseconds -ge $limitMs) { $timedOut = $true; break }
+            Start-Sleep -Milliseconds 100
+        }
+        if ($timedOut -or $cancelled) {
+            # taskkill /T takes the grandchildren too; Process.Kill only reaps the
+            # host, which would leave e.g. 'ping -t' running forever.
+            try { & taskkill /PID $proc.Id /T /F 2>&1 | Out-Null } catch { }
+            try { if (-not $proc.HasExited) { $proc.Kill() } } catch { }
+            [void]$proc.WaitForExit(5000)
+        }
+
+        $stdout = ''
+        $stderr = ''
+        try { if ($outTask.Wait(5000)) { $stdout = [string]$outTask.Result } } catch { }
+        try { if ($errTask.Wait(5000)) { $stderr = [string]$errTask.Result } } catch { }
+
+        $exitCode = $null
+        try { if ($proc.HasExited) { $exitCode = $proc.ExitCode } } catch { }
+
+        $combined = $stdout
+        if (-not [string]::IsNullOrWhiteSpace($stderr)) {
+            if ($combined -and -not $combined.EndsWith([Environment]::NewLine)) { $combined += [Environment]::NewLine }
+            $combined += $stderr
+        }
+        return @{ output = $combined; exit_code = $exitCode; timed_out = $timedOut; cancelled = $cancelled }
+    } catch {
+        return @{ output = ''; error = $_.Exception.Message; exit_code = $null; timed_out = $false; cancelled = $false }
+    } finally {
+        if ($null -ne $proc) { try { $proc.Dispose() } catch { } }
+        try { if (Test-Path -LiteralPath $tmpFile) { Remove-Item -LiteralPath $tmpFile -Force } } catch { }
+    }
+}
+
 function Invoke-GemmaPowerShellTool {
     param([string]$Command)
     if ([string]::IsNullOrWhiteSpace($Command)) { throw 'run_powershell requires a command.' }
@@ -1705,6 +1804,10 @@ function Invoke-GemmaPowerShellTool {
     $previousProgressPreference = $ProgressPreference
     $previousInformationPreference = $InformationPreference
     $previousApprovedToolState = $script:InApprovedPowerShellTool
+    # Ctrl+C has to keep working while a command runs, not only while a request is
+    # in flight: the turn already put the console into TreatControlCAsInput mode.
+    $previousCanReadKeys = $script:GemmaCanReadKeys
+    $script:GemmaCanReadKeys = $true
     # $LASTEXITCODE is only set by native commands, so a stale value from an
     # earlier tool call would make the model chase a failure that never happened.
     # Reset it for the run and restore it in finally, even when the command throws.
@@ -1715,9 +1818,37 @@ function Invoke-GemmaPowerShellTool {
         $ProgressPreference = 'SilentlyContinue'
         $InformationPreference = 'SilentlyContinue'
         $commandWatch = [Diagnostics.Stopwatch]::StartNew()
-        $output = Invoke-Expression $Command *>&1 | Out-String -Width $MIRA_POWERSHELL_OUTPUT_WIDTH
-        $commandWatch.Stop()
-        $commandExitCode = $global:LASTEXITCODE
+        $commandExitCode = $null
+        $commandTimedOut = $false
+        $commandCancelled = $false
+        $output = ''
+        $useChildProcess = (-not [string]::IsNullOrWhiteSpace([string]$MIRA_TOOL_ISOLATION)) -and
+            ([string]$MIRA_TOOL_ISOLATION).Trim().ToLowerInvariant() -ne 'inproc' -and
+            [bool](Get-Command Invoke-GemmaToolProcess -ErrorAction SilentlyContinue)
+        if ($useChildProcess) {
+            $procResult = Invoke-GemmaToolProcess -Command $Command -TimeoutSeconds ([int]$MIRA_TOOL_TIMEOUT_SEC)
+            $output = [string]$procResult.output
+            $commandExitCode = $procResult.exit_code
+            $commandTimedOut = [bool]$procResult.timed_out
+            $commandCancelled = [bool]$procResult.cancelled
+            if ($procResult.ContainsKey('error') -and $procResult.error) {
+                $output = $output + [Environment]::NewLine + '[run_powershell: runner error: ' + [string]$procResult.error + ']'
+            }
+            if ($commandTimedOut) {
+                $output = $output + [Environment]::NewLine + "[run_powershell: killed after $([int]$MIRA_TOOL_TIMEOUT_SEC)s without finishing. Raise `$MIRA_TOOL_TIMEOUT_SEC, or set it to 0 for no limit.]"
+            }
+            if ($commandCancelled) {
+                $output = $output + [Environment]::NewLine + '[run_powershell: cancelled by Ctrl+C, the command was killed. Do not retry it unless the user asks.]'
+            }
+            # The child cannot change the CLI's own location, so report the one it used.
+            $commandWatch.Stop()
+        } else {
+            # Escape hatch: in-process execution keeps session state but cannot be
+            # timed out, interrupted or isolated from the CLI.
+            $output = Invoke-Expression $Command *>&1 | Out-String -Width $MIRA_POWERSHELL_OUTPUT_WIDTH
+            $commandWatch.Stop()
+            $commandExitCode = $global:LASTEXITCODE
+        }
         if ($null -eq $output) { $output = '' }
 
         # Exit status and duration belong in the transcript: without them the
@@ -1733,6 +1864,7 @@ function Invoke-GemmaPowerShellTool {
             [void]$statusBits.Add(([string][Math]::Round($commandWatch.Elapsed.TotalSeconds,1)) + 's')
             $notable = $true
         }
+        if ($commandTimedOut -or $commandCancelled) { $notable = $false }
         if ($notable) { $output = $output + [Environment]::NewLine + '[run_powershell: ' + ($statusBits -join ', ') + ']' }
 
         # Oversized output goes to tool memory first, so get_tool_output can page
@@ -1765,6 +1897,7 @@ function Invoke-GemmaPowerShellTool {
         $InformationPreference = $previousInformationPreference
         $script:InApprovedPowerShellTool = $previousApprovedToolState
         $global:LASTEXITCODE = $previousExitCode
+        $script:GemmaCanReadKeys = $previousCanReadKeys
     }
 }
 
@@ -3926,7 +4059,7 @@ while ($true) {
         },
         @{
             name = "run_powershell"
-            description = "Run commands in the user's local Windows PowerShell session for real machine inspection and tasks. Permission mode is controlled by .ask (confirmation, default Yes) and .autopilot (execute without confirmation). Use PowerShell syntax, never Bash. Continue using tool results to complete multi-step tasks; do not claim a task is blocked merely because local inspection is needed. EFFICIENCY RULES: one command must fully answer the current question - combine related inspections with ';' into a single command (e.g. Get-Item -LiteralPath 'X' | Format-List *; Get-ChildItem -LiteralPath 'X' | Select-Object -First 50 Name,Length,LastWriteTime) instead of issuing several sequential commands for the same goal. Never re-run a command whose output is already in context. Prefer one thorough command over many small probes."
+            description = "Run commands in the user's local Windows PowerShell session for real machine inspection and tasks. Permission mode is controlled by .ask (confirmation, default Yes) and .autopilot (execute without confirmation). Use PowerShell syntax, never Bash. Continue using tool results to complete multi-step tasks; do not claim a task is blocked merely because local inspection is needed. EFFICIENCY RULES: one command must fully answer the current question - combine related inspections with ';' into a single command (e.g. Get-Item -LiteralPath 'X' | Format-List *; Get-ChildItem -LiteralPath 'X' | Select-Object -First 50 Name,Length,LastWriteTime) instead of issuing several sequential commands for the same goal. Never re-run a command whose output is already in context. Prefer one thorough command over many small probes. Each call runs in a FRESH child PowerShell process: chain steps with ';' inside one command instead of relying on cd, variables or functions from a previous call, and expect long-running commands to be killed when they exceed the tool timeout."
             parameters = @{ type = "object"; properties = @{ command = @{ type = "string"; description = "PowerShell command to execute on the Windows host." } }; required = @("command") }
         },
         @{
