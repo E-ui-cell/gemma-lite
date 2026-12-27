@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
     Contract tests for gemma-lite.ps1 (ENG-J1).
 
@@ -253,6 +253,33 @@ foreach ($c in $budgetChecks) {
     Check -Name $c.Name -Ok ($m.Success -and [int]$m.Groups[1].Value -gt 0) -Detail "missing or zero"
 }
 Check -Name "stream timeout is named in its error" -Ok ($text -match 'Stream timeout:') -Detail "the user cannot tell which budget fired"
+
+# ---------------------------------------------------------------- 7b. every internal call names a real function
+# A misspelled helper in a cold branch passes every other check: the parser is happy,
+# the registry is happy, and the typo only surfaces the day that branch runs. Text
+# scanning is not good enough here (stripping comments and strings reliably is its own
+# bug farm), so use the parser: FunctionDefinitionAst gives the definitions, CommandAst
+# gives the invocations, and string literals never become a CommandAst.
+$astFunctions = New-Object System.Collections.Generic.List[string]
+$astCalls = New-Object System.Collections.Generic.List[string]
+$astFiles = @($Path) + @($libFiles | ForEach-Object { $_.FullName })
+foreach ($af in $astFiles) {
+    $afTokens = $null
+    $afErrors = $null
+    $afAst = [System.Management.Automation.Language.Parser]::ParseFile($af, [ref]$afTokens, [ref]$afErrors)
+    if ($null -eq $afAst) { continue }
+    foreach ($fn in $afAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) {
+        [void]$astFunctions.Add([string]$fn.Name)
+    }
+    foreach ($cmd in $afAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true)) {
+        $cmdName = [string]$cmd.GetCommandName()
+        if (-not [string]::IsNullOrWhiteSpace($cmdName)) { [void]$astCalls.Add($cmdName) }
+    }
+}
+$customCalls = @($astCalls | Where-Object { $_ -match '^(?:[A-Z][A-Za-z]+)-(?:Gemma|Gemini|Mira|Antigravity|Nvidia)' } | Sort-Object -Unique)
+$undefinedCalls = @($customCalls | Where-Object { $astFunctions -notcontains $_ })
+Check -Name "every internal call names a defined function" -Ok ($undefinedCalls.Count -eq 0) -Detail ("undefined: " + ($undefinedCalls -join ', '))
+Check -Name "the call audit actually found calls" -Ok ($customCalls.Count -ge 50) -Detail ("found " + $customCalls.Count)
 
 # ---------------------------------------------------------------- 8. the loop cannot die on one bad tool
 Check -Name "tool dispatch is wrapped in try/catch" -Ok ($text -match '(?m)catch\s*\{[^}]*tool') -Detail "a throwing handler would end the session"
