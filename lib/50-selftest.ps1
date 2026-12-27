@@ -312,6 +312,9 @@ function Invoke-GemmaSelfTest {
         Test-One -Name 'boot: every loaded module is timed' -Ok ($bootModuleCount -ge 10) -Detail ([string]$bootModuleCount + ' module(s) timed')
         Test-One -Name 'boot: module load time is measured, not zero' -Ok ([int]$script:GemmaLibLoadMs -gt 0) -Detail ([string]$script:GemmaLibLoadMs + ' ms')
         Test-One -Name 'boot: module times fit inside the elapsed clock' -Ok ($bootModuleSum -le $bootElapsed) -Detail ($bootModuleSum.ToString() + ' <= ' + $bootElapsed.ToString() + ' ms')
+        $bootPhaseCount = 0
+        try { $bootPhaseCount = @($script:GemmaBootPhases).Count } catch { }
+        Test-One -Name 'boot: bootstrap phases are recorded' -Ok ($bootPhaseCount -ge 6) -Detail ([string]$bootPhaseCount + ' phase(s)')
         $bootReport = @(Get-GemmaBootReport -Prefix '')
         Test-One -Name 'boot: the report names host and script separately' -Ok ($bootReport.Count -ge 2 -and ([string]$bootReport[0]) -match 'total' -and ([string]$bootReport[0]) -match 'host') -Detail ([string]$bootReport[0])
     } catch {

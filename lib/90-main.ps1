@@ -59,6 +59,11 @@ function Get-GemmaBootReport {
     if ($files -eq 0) { return @($lines) }
     [void]$lines.Add(('{0}  {1} module(s) {2} ms, entry + main body {3} ms{4}' -f $Prefix, $files, $inModules, [Math]::Max(0, $scriptMs - $inModules), $close))
     try {
+        $phases = @()
+        try { $phases = @($script:GemmaBootPhases) } catch { }
+        if ($phases.Count -gt 0) { [void]$lines.Add(('{0}  bootstrap phases: {1}{2}' -f $Prefix, ($phases -join ' | '), $close)) }
+    } catch { }
+    try {
         # Size next to time: a module that is slow in proportion to its bytes is parse, one that
         # is not is execution - and those have different fixes.
         $shownModules = if ([bool]$All) { $script:GemmaModuleMs.GetEnumerator() | Sort-Object -Property Value -Descending } else { $script:GemmaModuleMs.GetEnumerator() | Sort-Object -Property Value -Descending | Select-Object -First 5 }
@@ -73,8 +78,26 @@ function Get-GemmaBootReport {
             # yet. Add the remainder as its line, otherwise the biggest file is missing from the
             # profile and the numbers do not add up to the total.
             $restMs = [Math]::Max(0, $scriptMs - $inModules)
-            $slowest = @($slowest) + @(('90-main (body so far) {0}ms' -f $restMs))
+            $slowest = @($slowest) + @(('90-main (parse + body so far) {0}ms' -f $restMs))
             [void]$lines.Add(('{0}  module: {1}{2}' -f $Prefix, ($slowest -join ' | '), $close))
+            # Parse alone, for the same files. A module whose load time is close to its parse time
+            # is bytes; a module that loads far slower than it parses is doing work at load - and
+            # 01-bootstrap is the one to explain. This double-parses on purpose: it only runs under
+            # -BootOnly, which is not a mode anyone lives in.
+            try {
+                $parseParts = New-Object System.Collections.Generic.List[string]
+                foreach ($parseKey in @($script:GemmaModuleKb.Keys) + @('90-main.ps1')) {
+                    $parsePath = Join-Path (Join-Path $script:GemmaRoot 'lib') ([string]$parseKey)
+                    if (-not [IO.File]::Exists($parsePath)) { continue }
+                    $parseTokens = $null
+                    $parseErrors = $null
+                    $parseWatch = [Diagnostics.Stopwatch]::StartNew()
+                    [void][System.Management.Automation.Language.Parser]::ParseFile($parsePath, [ref]$parseTokens, [ref]$parseErrors)
+                    $parseWatch.Stop()
+                    [void]$parseParts.Add(('{0} {1}ms' -f ([string]$parseKey -replace '\.ps1$', ''), [int]$parseWatch.Elapsed.TotalMilliseconds))
+                }
+                if ($parseParts.Count -gt 0) { [void]$lines.Add(('{0}  parse only: {1}{2}' -f $Prefix, ($parseParts -join ' | '), $close)) }
+            } catch { }
         } elseif ($slowest.Count -gt 0) {
             [void]$lines.Add(('{0}  slowest: {1}{2}' -f $Prefix, ($slowest -join ', '), $close))
         }

@@ -30,7 +30,7 @@ $script:LastAnswer = ''
 $script:LastError = ''
 $script:LastFailureKind = ''
 # Bumped whenever behaviour changes, so a run against a stale checkout is obvious.
-$script:GemmaBuildTag = 'r2026-12-27.30'
+$script:GemmaBuildTag = 'r2026-12-27.31'
 $script:LastToolRounds = 0
 $script:LastStarted = Get-Date
 $script:LastExitCode = 0
@@ -51,6 +51,25 @@ if ($script:JsonOutput) {
 # ==============================================================================
 # WINDOWS POWERSHELL 5.1
 # ==============================================================================
+# ------------------------------------------------------------------------------
+# Boot phase clock. -BootOnly exists to be measured, and a per-module table is not
+# enough: 01-bootstrap reports 365 ms for 26 KB while a 66 KB file reports 24 ms, so
+# the cost here is what this file DOES, not what it takes to parse. These marks say
+# which part. Same stopwatch as the boot clock, so the numbers line up.
+# ------------------------------------------------------------------------------
+if ($null -eq $script:GemmaBootPhases) { $script:GemmaBootPhases = New-Object System.Collections.Generic.List[string] }
+$script:GemmaBootPhaseLastMs = 0.0
+function Set-GemmaBootPhase {
+    param([string]$Name)
+    try {
+        $phaseNow = $script:GemmaBootWatch.Elapsed.TotalMilliseconds
+        $phaseMs = [int]($phaseNow - [double]$script:GemmaBootPhaseLastMs)
+        $script:GemmaBootPhaseLastMs = $phaseNow
+        [void]$script:GemmaBootPhases.Add(('{0} {1}' -f $Name, $phaseMs))
+    } catch { }
+}
+Set-GemmaBootPhase 'entry+knobs'
+
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
@@ -199,6 +218,8 @@ $MIRA_HTTP_RESPONSE_TIMEOUT_SEC  = 1800   # connect + response headers, and the 
 $MIRA_HTTP_IDLE_TIMEOUT_SEC      = 1800   # silence allowed between stream lines after the first one
 $MIRA_HTTP_BLOCKING_TIMEOUT_SEC  = 1800   # Invoke-RestMethod -TimeoutSec for non-streaming calls
 $MIRA_HTTP_READ_WRITE_TIMEOUT_SEC = 3600  # socket-level read/write; keep it ABOVE the idle budget so the stream watchdog reports the reason first
+Set-GemmaBootPhase 'config'
+
 # Overlay a JSON config file on the defaults above so knobs can be changed
 # without editing this script (FEAT-J7). Precedence: defaults < config file.
 # Unknown keys are listed once and ignored; a broken file never blocks startup.
@@ -265,6 +286,8 @@ function Get-GemmaNearestKnob {
     return ''
 }
 
+Set-GemmaBootPhase 'env'
+
 # Environment overrides, applied after the config file so a one-off `set MIRA_X=...` in the
 # console beats the saved default. On Windows that is the obvious way to try a setting without
 # editing JSON, and before this it silently did nothing. Only names that already exist as knobs
@@ -310,6 +333,8 @@ if ($envAppliedKnobs -gt 0 -or $envUnknownKnobs.Count -gt 0) {
     Write-Host ('[Env] ' + ($envParts -join '; ')) -ForegroundColor DarkGray
 }
 
+Set-GemmaBootPhase 'console+title'
+
 $MIRA_CONSOLE_TITLE = 'GEMMA CLI'
 function Update-GemmaWindowTitle { try { $Host.UI.RawUI.WindowTitle = "$([string]$MIRA_CONSOLE_TITLE)  $((Get-Location).Path)" } catch {} }
 Update-GemmaWindowTitle
@@ -329,6 +354,8 @@ $MODEL   = $MIRA_DEFAULT_MODEL
 #$MODEL   = "gemini-3.1-flash-lite-preview"
 #$MODEL   = "gemma-4-26b-a4b-it"
 
+Set-GemmaBootPhase 'key+model'
+
 $SystemInstruction = @{
     parts = @(
         @{ text = $MIRA_DEFAULT_SYSTEM_PROMPT }
@@ -345,6 +372,8 @@ For locating a file and showing it in Explorer, use Get-ChildItem and explorer.e
 Output no Markdown fences, no explanation, and no alternatives unless one command cannot safely express the task.
 "@
 }
+
+Set-GemmaBootPhase 'instruction'
 
 # Project instructions (FEAT-J4): look for AGENTS.md from the current directory
 # upwards and fold it into the system instruction. Best effort only - a missing or
@@ -372,6 +401,8 @@ if ([bool]$MIRA_USE_AGENTS_FILE) {
         }
     } catch { }
 }
+
+Set-GemmaBootPhase 'agents-file'
 
 # ==============================================================================
 # GEMINI API REQUEST STATE / OPTIONAL REQUEST FIELDS
@@ -436,3 +467,4 @@ $script:AntigravityProject = $null
 $script:AntigravityWebSearchModelIds = $null
 $script:AntigravityCapabilityProbeAttempted = $false
 $script:GemmaModelCache = @{}
+Set-GemmaBootPhase 'request-state'
