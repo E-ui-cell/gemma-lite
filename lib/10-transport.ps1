@@ -46,6 +46,22 @@ function Get-GemmaFailureKind {
 # callers (the -Json contract) can report it as data too.
 # Same set the blocking path treats as transient. Kept in one place so the stream
 # retry and the failure layer cannot drift apart.
+function ConvertTo-GemmaWireJson {
+    # The one place a request object becomes the bytes we POST.
+    #
+    # Windows PowerShell 5.1 pretty-prints ConvertTo-Json by default: four spaces of
+    # indentation per level, one property per line. A Gemini/NVIDIA request nests five
+    # to seven levels deep and carries sixteen tool declarations, so the indentation
+    # alone ran to tens of kilobytes - every byte of it billed as prompt tokens and
+    # discarded by the endpoint the moment it parses the body. -Compress sends the same
+    # document, minified.
+    param(
+        [Parameter(Mandatory = $true)][object]$Payload,
+        [int]$Depth = 30
+    )
+    return ($Payload | ConvertTo-Json -Depth $Depth -Compress)
+}
+
 function Test-GemmaRetryableFailure {
     param([string]$Message)
     if ([string]::IsNullOrWhiteSpace($Message)) { return $false }
@@ -440,7 +456,7 @@ function Save-AntigravityToken {
     $path = Get-AntigravityTokenPath
     $directory = Split-Path -Parent $path
     if (-not (Test-Path -LiteralPath $directory)) { New-Item -ItemType Directory -Path $directory -Force | Out-Null }
-    $json = $TokenData | ConvertTo-Json -Depth 8
+    $json = ConvertTo-GemmaWireJson -Payload $TokenData -Depth 8
     $temp = $path + '.tmp-' + [guid]::NewGuid().ToString('N')
     $backup = $null
 
@@ -584,7 +600,7 @@ function Invoke-AntigravityPost {
         Method = 'Post'
         Headers = $headers
         ContentType = 'application/json'
-        Body = ($Body | ConvertTo-Json -Depth 30)
+        Body = (ConvertTo-GemmaWireJson -Payload $Body -Depth 30)
         ErrorAction = 'Stop'
     }
     # Antigravity deliberately uses a non-standard User-Agent. PowerShell 7

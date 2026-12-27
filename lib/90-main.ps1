@@ -1030,6 +1030,7 @@ public static class GemmaNativeWindowsDpi {
 
         $usingAntigravityOAuth = ($script:Provider -eq 'antigravity')
         $usingNvidia = ($script:Provider -eq 'nvidia')
+        $nvidiaPayload = $null
         $requestProviderLabel = if ($usingAntigravityOAuth) { 'Antigravity' } elseif ($usingNvidia) { 'NVIDIA NIM' } else { 'Gemini API' }
 
         if ($usingAntigravityOAuth) {
@@ -1045,19 +1046,19 @@ public static class GemmaNativeWindowsDpi {
                 userAgent = "antigravity"
                 requestType = "agent"
             }
-            $jsonPayload = $requestEnvelope | ConvertTo-Json -Depth 30
+            $jsonPayload = ConvertTo-GemmaWireJson -Payload $requestEnvelope -Depth 30
             $url = "https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent"
             $requestHeaders = Get-AntigravityHeaders -AccessToken $accessToken
         } elseif ($usingNvidia) {
             $nvidiaKeys = @(Get-GemmaNvidiaApiKeys)
             if ($nvidiaKeys.Count -eq 0) { throw 'No NVIDIA API key found. Set NVIDIA_API_KEY (or NIM_API_KEY / NGC_API_KEY).' }
             $nvidiaPayload = ConvertTo-GemmaNvidiaPayload -GeminiPayload $payloadObj
-            $jsonPayload = $nvidiaPayload | ConvertTo-Json -Depth 30
+            $jsonPayload = ConvertTo-GemmaWireJson -Payload $nvidiaPayload -Depth 30
             $url = 'https://integrate.api.nvidia.com/v1/chat/completions'
             $requestHeaders = @{ Authorization = "Bearer $($nvidiaKeys[0])" }
         } else {
             if ([string]::IsNullOrWhiteSpace($API_KEY)) { throw "Gemini API key is not set. Set GEMINI_API." }
-            $jsonPayload = $payloadObj | ConvertTo-Json -Depth 20
+            $jsonPayload = ConvertTo-GemmaWireJson -Payload $payloadObj -Depth 20
             $url = "https://generativelanguage.googleapis.com/v1beta/models/$MODEL`:generateContent"
             $requestHeaders = @{ "x-goog-api-key" = $API_KEY }
         }
@@ -1083,25 +1084,47 @@ public static class GemmaNativeWindowsDpi {
             Write-Host ("  model    : {0}" -f [string]$script:MODEL) -ForegroundColor Gray
             Write-Host ("  transport: {0}" -f $(if ([bool]$script:EnableStreaming) { 'streaming' } else { 'blocking' })) -ForegroundColor Gray
             Write-Host ("  turns    : {0}   inline images: {1}   tools declared: {2}" -f $dryTurns, $dryImages, $dryTools) -ForegroundColor Gray
-            Write-Host ("  payload  : {0:N1} KB" -f ($jsonPayload.Length / 1KB)) -ForegroundColor Gray
+            # Byte count, not char count: a non-ASCII prompt is wider on the wire than
+            # in the string, and this line is about what the request costs.
+            $dryWireBytes = [Text.Encoding]::UTF8.GetByteCount($jsonPayload)
+            Write-Host ("  payload  : {0:N1} KB" -f ($dryWireBytes / 1KB)) -ForegroundColor Gray
             # Where the bytes actually go: a large fixed prefix is paid on every turn
             # unless the provider caches it, so show the split rather than one number.
             $drySystemLen = 0
             $dryToolsLen = 0
             try {
-                $drySys = $null
-                if ($null -ne $payloadObj.PSObject.Properties['systemInstruction']) { $drySys = $payloadObj.systemInstruction }
-                elseif ($null -ne $payloadObj.PSObject.Properties['messages'] -and @($payloadObj.messages).Count -gt 0) { $drySys = @($payloadObj.messages)[0] }
+                # Measure the object that is actually serialised, and read its keys
+                # through the dictionary interface: both payload shapes are
+                # hashtables/ordered dictionaries, where a key is not a PSObject
+                # property, so $obj.PSObject.Properties['tools'] always returned null
+                # and every byte was attributed to the conversation.
+                $drySrc = $payloadObj
+                if ($usingNvidia -and $null -ne $nvidiaPayload) { $drySrc = $nvidiaPayload }
+                $dryRead = {
+                    param($obj, $key)
+                    if ($null -eq $obj) { return $null }
+                    if ($obj -is [System.Collections.IDictionary]) {
+                        if ($obj.Contains($key)) { return $obj[$key] }
+                        return $null
+                    }
+                    $prop = $obj.PSObject.Properties[$key]
+                    if ($null -ne $prop) { return $prop.Value }
+                    return $null
+                }
+                $drySys = & $dryRead $drySrc 'systemInstruction'
+                if ($null -eq $drySys) {
+                    $dryMsgs = @(& $dryRead $drySrc 'messages')
+                    if ($dryMsgs.Count -gt 0) { $drySys = $dryMsgs[0] }
+                }
                 if ($null -ne $drySys) { $drySystemLen = ([string]($drySys | ConvertTo-Json -Depth 10 -Compress)).Length }
-            } catch { $drySystemLen = 0 }
-            try {
-                if ($null -ne $payloadObj.PSObject.Properties['tools']) { $dryToolsLen = ([string]($payloadObj.tools | ConvertTo-Json -Depth 20 -Compress)).Length }
-            } catch { $dryToolsLen = 0 }
-            $dryOtherLen = [Math]::Max(0, $jsonPayload.Length - $drySystemLen - $dryToolsLen)
+                $dryToolSet = & $dryRead $drySrc 'tools'
+                if ($null -ne $dryToolSet) { $dryToolsLen = ([string]($dryToolSet | ConvertTo-Json -Depth 20 -Compress)).Length }
+            } catch { $drySystemLen = 0; $dryToolsLen = 0 }
+            $dryOtherLen = [Math]::Max(0, $dryWireBytes - $drySystemLen - $dryToolsLen)
             Write-Host ("  split    : system {0:N1} KB | tools {1:N1} KB | conversation {2:N1} KB" -f ($drySystemLen / 1KB), ($dryToolsLen / 1KB), ($dryOtherLen / 1KB)) -ForegroundColor Gray
             # Rough capacity check: 4 chars per token over the serialised request, the
             # same rule the compaction budget uses, so the numbers are comparable.
-            $dryEstTokens = [int]($jsonPayload.Length / 4)
+            $dryEstTokens = [int]($dryWireBytes / 4)
             $dryBudget = [int]$MIRA_CONTEXT_TOKEN_BUDGET
             if ($dryBudget -gt 0) {
                 $dryPct = [Math]::Round((100.0 * $dryEstTokens) / $dryBudget, 1)
@@ -1255,12 +1278,12 @@ public static class GemmaNativeWindowsDpi {
                     try {
                         if ($usingNvidia) {
                             $nvidiaPayload.stream = $false
-                            $jsonPayload = ($nvidiaPayload | ConvertTo-Json -Depth 30)
+                            $jsonPayload = (ConvertTo-GemmaWireJson -Payload $nvidiaPayload -Depth 30)
                         } elseif ($usingAntigravityOAuth) {
-                            $jsonPayload = ($requestEnvelope | ConvertTo-Json -Depth 30)
+                            $jsonPayload = (ConvertTo-GemmaWireJson -Payload $requestEnvelope -Depth 30)
                         } else {
                             # Gemini API key provider: rebuild the plain payload.
-                            $jsonPayload = ($payloadObj | ConvertTo-Json -Depth 20)
+                            $jsonPayload = (ConvertTo-GemmaWireJson -Payload $payloadObj -Depth 20)
                         }
                         $utf8Bytes = [System.Text.Encoding]::UTF8.GetBytes($jsonPayload)
                     } catch {

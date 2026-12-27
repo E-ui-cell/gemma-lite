@@ -1,4 +1,4 @@
-# ==============================================================================
+﻿# ==============================================================================
 # 50 SELFTEST (split out of gemma-lite.ps1, ENG-J2)
 # ==============================================================================
 
@@ -172,7 +172,31 @@ function Invoke-GemmaSelfTest {
         Test-One -Name 'Test-GemmaRetryableFailure runs' -Ok $false -Detail $_.Exception.Message
     }
 
-    # ---- 8. tool registry and policy wiring
+    # ---- 8. wire serialisation stays minified and lossless
+    try {
+        $wireProbe = [ordered]@{
+            model = 'probe-model'
+            messages = @([ordered]@{ role = 'user'; content = "line one`nline two" })
+            tools = @([ordered]@{ type = 'function'; function = [ordered]@{ name = 'probe'; description = 'd' } })
+        }
+        $wireJson = [string](ConvertTo-GemmaWireJson -Payload $wireProbe -Depth 20)
+        $wireHasNewline = ($wireJson -match "[`r`n]")
+        Test-One -Name 'wire json carries no pretty-print newlines' -Ok (-not $wireHasNewline)
+        # Lossless: it must still parse, and an embedded newline in a *value* has to
+        # survive as the two-character escape rather than being stripped.
+        $wireBack = $null
+        try { $wireBack = $wireJson | ConvertFrom-Json } catch { $wireBack = $null }
+        $wireOk = ($null -ne $wireBack -and [string]$wireBack.model -eq 'probe-model' -and [string]$wireBack.messages[0].content -eq "line one`nline two")
+        Test-One -Name 'wire json round-trips without loss' -Ok $wireOk
+        # Indentation was the whole point: a real-shaped payload must shrink.
+        $prettyLen = ([string]($wireProbe | ConvertTo-Json -Depth 20)).Length
+        $wireLen = $wireJson.Length
+        Test-One -Name 'wire json is smaller than the pretty-printed form' -Ok ($wireLen -lt $prettyLen) -Detail ("$wireLen vs $prettyLen chars")
+    } catch {
+        Test-One -Name 'wire serialisation runs' -Ok $false -Detail $_.Exception.Message
+    }
+
+    # ---- 9. tool registry and policy wiring
     try {
         $specCount = $script:GemmaToolSpec.Count
         Test-One -Name 'the tool spec is populated' -Ok ($specCount -ge 10) -Detail ('spec ' + $specCount)
