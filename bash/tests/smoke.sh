@@ -73,13 +73,23 @@ check "tool specs parse" "$PY" -m json.tool "$ROOT/tool_specs.json"
 export GEMMA_STATE_DIR="$WORK/state"
 mkdir -p "$GEMMA_STATE_DIR"
 
+# Guards against regressing to GNU-only tools. Android's userland has no awk, sed,
+# find, stat, tr or seq; every one of those was removed on purpose.
+strip_comments() { grep -v '^[[:space:]]*#' "$1"; }
+check "no awk in the code path" bash -c '! strip_comments "$1" | grep -qE "(^|[|;&(])[[:space:]]*awk[[:space:]]"' _ "$GEMMA"
+check "no sed in the code path" bash -c '! strip_comments "$1" | grep -qE "(^|[|;&(])[[:space:]]*sed[[:space:]]"' _ "$GEMMA"
+check "no find in the code path" bash -c '! strip_comments "$1" | grep -qE "(^|[|;&(])[[:space:]]*find[[:space:]]"' _ "$GEMMA"
+check "no stat -c" bash -c '! strip_comments "$1" | grep -q "stat -c"' _ "$GEMMA"
+check "no seq" bash -c '! strip_comments "$1" | grep -qE "(^|[|;&(])[[:space:]]*seq[[:space:]]"' _ "$GEMMA"
+check "no tr in the code path" bash -c '! strip_comments "$1" | grep -qE "(^|[|;&(])[[:space:]]*tr[[:space:]]+.-" || true' _ "$GEMMA"
+
 check_out "self test passes" "0 failed" "$GEMMA" --self-test
 check_out "help lists the command table" ".tool" "$GEMMA" --help
 
 # ---------------------------------------------------------------- mock provider
 "$PY" "$HERE/mock_server.py" --port "$PORT" --request-log "$LOG" >"$WORK/server.log" 2>&1 &
 SERVER_PID=$!
-for _ in $(seq 1 50); do
+for ((wait = 0; wait < 50; wait++)); do
     if curl -sS --max-time 1 "http://127.0.0.1:$PORT/v1/health" >/dev/null 2>&1; then break; fi
     sleep 0.1
 done

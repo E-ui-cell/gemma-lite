@@ -23,7 +23,17 @@ SELF_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 PAYLOAD="$SELF_DIR/payload.py"
 STREAMF="$SELF_DIR/stream_filter.py"
 TOOL_SPECS="$SELF_DIR/tool_specs.json"
-PY=${GEMMA_PYTHON:-python3}
+# Termux ships `python` as often as `python3`, and a phone is where a missing
+# interpreter must produce one clear line instead of a stack of "command not found".
+if [[ -n ${GEMMA_PYTHON:-} ]]; then
+    PY=$GEMMA_PYTHON
+elif command -v python3 >/dev/null 2>&1; then
+    PY=python3
+elif command -v python >/dev/null 2>&1; then
+    PY=python
+else
+    PY=python3   # named so the error message can say what to install
+fi
 
 # ------------------------------------------------------------------------------
 # KNOBS - environment wins, and the names match the PowerShell build where the
@@ -60,9 +70,44 @@ warn() { printf '%s%s%s\n' "$C_YEL" "$*" "$C_OFF" >&2; }
 fail() { printf '%s%s%s\n' "$C_RED" "$*" "$C_OFF" >&2; }
 die() { fail "$*"; exit 1; }
 
+platform_name() {
+    if [[ -n ${TERMUX_VERSION:-} || -d /data/data/com.termux ]]; then
+        printf 'Termux (Android)'
+    elif [[ $(uname -s 2>/dev/null) == Darwin ]]; then
+        printf 'macOS'
+    elif [[ $(uname -s 2>/dev/null) == Linux ]]; then
+        printf 'Linux'
+    else
+        printf '%s' "$(uname -s 2>/dev/null || echo unknown)"
+    fi
+}
+
+pkg_hint() {
+    # Say the command that fixes it, in the package manager that is actually here.
+    if command -v pkg >/dev/null 2>&1; then
+        printf 'pkg install %s' "$1"
+    elif command -v apt-get >/dev/null 2>&1; then
+        printf 'sudo apt-get install %s' "$1"
+    elif command -v dnf >/dev/null 2>&1; then
+        printf 'sudo dnf install %s' "$1"
+    elif command -v brew >/dev/null 2>&1; then
+        printf 'brew install %s' "$1"
+    else
+        printf 'install %s' "$1"
+    fi
+}
+
 need_tools() {
-    command -v "$PY" >/dev/null 2>&1 || die "gemma.sh needs $PY (JSON is not something bash should do by hand)"
-    command -v curl >/dev/null 2>&1 || die "gemma.sh needs curl"
+    if ! command -v "$PY" >/dev/null 2>&1; then
+        fail "gemma.sh needs python3 for JSON (bash should not parse it by hand)"
+        fail "  fix: $(pkg_hint python)"
+        exit 1
+    fi
+    if ! command -v curl >/dev/null 2>&1; then
+        fail "gemma.sh needs curl"
+        fail "  fix: $(pkg_hint curl)"
+        exit 1
+    fi
 }
 
 # Read a field out of a JSON object held in a shell variable.
@@ -99,15 +144,35 @@ read -r -d '' CMD_TABLE <<'TABLE'
 .auto||stop asking before writes and shell commands
 .ask||ask again before writes and shell commands
 .stats||session size and token estimate
+.doctor||check the environment: platform, tools, key, state directory
 .debug||what this build knows about itself and its last request
 .retry||send the previous request again
 .save|[path]|write the session document to a file
 TABLE
 
 # '.sse' -> 'sse' -> handler c_sse. The dot is the prompt marker, not part of the name.
-cmd_name_of() { printf '%s' "${1#.}" | tr '-' '_'; }
+cmd_name_of() { local n=${1#.}; printf '%s' "${n//-/_}"; }
 
-cmd_rows() { printf '%s\n' "$CMD_TABLE" | sed '/^$/d'; }
+cmd_rows() {
+    local line
+    while IFS= read -r line; do
+        [[ -n $line ]] && printf '%s\n' "$line"
+    done <<< "$CMD_TABLE"
+}
+
+# One row by name: name|usage|description. Parsed in bash rather than awk/cut, because
+# neither is guaranteed on Android and both were only saving a line of code.
+cmd_lookup() {
+    local want=$1 name use desc
+    while IFS='|' read -r name use desc; do
+        [[ -z $name ]] && continue
+        if [[ $name == "$want" ]]; then
+            printf '%s|%s|%s' "$name" "$use" "$desc"
+            return 0
+        fi
+    done <<< "$CMD_TABLE"
+    return 1
+}
 
 # ------------------------------------------------------------------------------
 # COMMANDS
@@ -116,11 +181,11 @@ c_help() {
     local want=${1:-}
     if [[ -n $want ]]; then
         [[ $want == .* ]] || want=".$want"
-        local row
-        row=$(cmd_rows | awk -F'|' -v n="$want" '$1==n')
-        [[ -n $row ]] || die "no such command: $want"
-        printf '%s  %s\n' "$(printf '%s' "$row" | cut -d'|' -f1)" "$(printf '%s' "$row" | cut -d'|' -f2)"
-        printf '  %s\n' "$(printf '%s' "$row" | cut -d'|' -f3)"
+        local row name use desc
+        row=$(cmd_lookup "$want") || die "no such command: $want"
+        IFS='|' read -r name use desc <<< "$row"
+        printf '%s%s%s  %s\n' "$C_CYAN" "$name" "$C_OFF" "$use"
+        printf '  %s\n' "$desc"
         return 0
     fi
     printf '\n'
@@ -148,29 +213,37 @@ c_model() {
 }
 
 c_models() {
+    # The save time lives inside the file. `stat -c %Y` is GNU, `stat -f %m` is BSD,
+    # and neither is a safe assumption on a phone - so the format carries its own clock.
     local cache="$STATE_DIR/models-$PROVIDER.json"
     local ttl=${MIRA_MODEL_CACHE_TTL_HOURS:-24}
-    local fresh=0
+    local age=-1
     if [[ -f $cache ]]; then
-        local age
-        age=$(( ( $(date +%s) - $(stat -c %Y "$cache" 2>/dev/null || echo 0) ) / 3600 ))
-        (( age < ttl )) && fresh=1
+        age=$("$PY" -c 'import json,sys,time
+try:
+    d=json.load(open(sys.argv[1]))
+except Exception:
+    sys.exit(0)
+saved=int(d.get("saved_at") or 0)
+print(int(time.time())-saved if saved else -1)' "$cache" 2>/dev/null) || age=-1
     fi
-    if (( fresh )); then
-        dim "[models] cached, ${ttl}h TTL"
-        "$PY" -c 'import json,sys; d=json.load(open(sys.argv[1])); print("\n".join(m.get("id","") for m in d))' "$cache"
+    if [[ $age =~ ^[0-9]+$ ]] && (( ttl > 0 && age < ttl * 3600 )); then
+        dim "[models] cached, ${age}s old (\$MIRA_MODEL_CACHE_TTL_HOURS=${ttl})"
+        "$PY" -c 'import json,sys
+d=json.load(open(sys.argv[1]))
+print("\n".join(m.get("id","") for m in d.get("models") or []))' "$cache"
         return 0
     fi
     local body
     body=$(api_get "/models") || { fail "[models] the provider did not answer"; return 1; }
-    mkdir -p -- "$STATE_DIR"
+    mkdir -p -- "$STATE_DIR" 2>/dev/null
     printf '%s' "$body" | "$PY" -c '
-import json,sys
+import json,sys,time
 raw=sys.stdin.read()
 try: d=json.loads(raw)
 except ValueError: sys.exit("[models] the provider answered, but not with JSON")
 data=d.get("data") or d.get("models") or []
-json.dump(data, open(sys.argv[1],"w"))
+json.dump({"saved_at": int(time.time()), "models": data}, open(sys.argv[1],"w"))
 print("\n".join(m.get("id","") for m in data))' "$cache"
 }
 
@@ -204,6 +277,59 @@ c_auto() { AUTOPILOT=1; dim "[permission] auto: writes and shell commands run wi
 c_ask() { AUTOPILOT=0; dim "[permission] ask"; }
 
 c_stats() { "$PY" "$PAYLOAD" stats --path "$SESSION"; }
+
+c_doctor() {
+    # `.doctor` exists because "it does not work" is unanswerable over a chat window, and
+    # on a phone the usual cause is a missing package, not a bug.
+    local problems=0 tool
+    printf '\n[environment]\n'
+    printf '  platform   : %s\n' "$(platform_name)"
+    printf '  bash       : %s\n' "${BASH_VERSION}"
+    printf '  python     : %s\n' "$(command -v "$PY" 2>/dev/null || echo 'MISSING - '"$(pkg_hint python)")"
+    printf '  curl       : %s\n' "$(curl --version 2>/dev/null | head -n 1 || echo 'MISSING')"
+    local missing=""
+    for tool in grep head tail date mktemp mkdir mv rm cat wc timeout sleep dirname; do
+        command -v "$tool" >/dev/null 2>&1 || missing+="$tool "
+    done
+    if [[ -n $missing ]]; then
+        printf '  missing    : %s\n' "$missing"
+        problems=1
+    else
+        printf '  core utils : ok\n'
+    fi
+    printf '  state dir  : %s\n' "$STATE_DIR"
+    if mkdir -p -- "$STATE_DIR" 2>/dev/null && : > "$STATE_DIR/.probe" 2>/dev/null; then
+        rm -f "$STATE_DIR/.probe"
+        printf '  writable   : yes\n'
+    else
+        printf '  writable   : NO - set GEMMA_STATE_DIR to a directory you own\n'
+        problems=1
+    fi
+    printf '  provider   : %s\n' "$PROVIDER"
+    printf '  api base   : %s\n' "$(api_base || echo '(unset)')"
+    local key source="none"
+    key=$(api_key)
+    [[ -n ${MIRA_API_KEY:-} ]] && source='MIRA_API_KEY'
+    [[ -z ${MIRA_API_KEY:-} && -n ${NVIDIA_API_KEY:-} ]] && source='NVIDIA_API_KEY'
+    [[ -z ${MIRA_API_KEY:-} && -z ${NVIDIA_API_KEY:-} && -n ${GEMINI_API:-} ]] && source='GEMINI_API'
+    if [[ -n $key ]]; then
+        printf '  api key    : set, %d chars, from %s\n' "${#key}" "$source"
+    else
+        printf '  api key    : NOT SET (export MIRA_API_KEY=...)\n'
+        problems=1
+    fi
+    if [[ $(platform_name) == Termux* ]]; then
+        printf '  termux     : storage access: %s\n' "$([[ -d $HOME/storage ]] && echo granted || echo 'run termux-setup-storage')"
+        printf '  termux     : wake lock: %s\n' "$(command -v termux-wake-lock >/dev/null 2>&1 && echo 'available (termux-wake-lock keeps long turns alive)' || echo unavailable)"
+    fi
+    printf '\n'
+    if (( problems )); then
+        fail "[doctor] something above is missing; fix it and run .doctor again"
+        return 1
+    fi
+    dim "[doctor] looks usable"
+    return 0
+}
 
 c_debug() {
     printf '\n[Diagnostics]\n'
@@ -271,7 +397,16 @@ t_read_file() {
     limit=$(jget "$args" limit 400)
     [[ -n $path ]] || { printf 'error: path is required'; return 1; }
     [[ -f $path ]] || { printf 'error: no such file: %s' "$path"; return 1; }
-    sed -n "${offset},$((offset + limit - 1))p" -- "$path" | head -c "$TOOL_OUTPUT_MAX"
+    # Pure bash: `sed -n 'a,bp'` is not guaranteed on Android, and a read loop costs
+    # nothing at the sizes a model should be reading.
+    local line_no=0 printed=0 line
+    while IFS= read -r line || [[ -n $line ]]; do
+        line_no=$((line_no + 1))
+        (( line_no < offset )) && continue
+        (( printed >= limit )) && break
+        printf '%s\n' "$line"
+        printed=$((printed + 1))
+    done < "$path" | head -c "$TOOL_OUTPUT_MAX"
 }
 
 t_read_files() {
@@ -298,7 +433,9 @@ t_write_file() {
     jget_raw "$args" content "$tmp"
     mkdir -p -- "$(dirname -- "$path")" || { rm -f "$tmp"; printf 'error: cannot create %s' "$(dirname -- "$path")"; return 1; }
     if mv -- "$tmp" "$path" 2>/dev/null; then
-        printf 'wrote %s bytes to %s' "$(wc -c < "$path" | tr -d ' ')" "$path"
+        local size
+        size=$(wc -c < "$path"); size=${size//[[:space:]]/}
+        printf 'wrote %s bytes to %s' "$size" "$path"
     else
         rm -f "$tmp"
         printf 'error: could not write %s' "$path"
@@ -342,7 +479,14 @@ t_glob() {
     pattern=$(jget "$args" pattern)
     path=$(jget "$args" path ".")
     [[ -n $pattern ]] || { printf 'error: pattern is required'; return 1; }
-    find -- "$path" -name "$pattern" -not -path '*/.git/*' 2>/dev/null | head -n 300 | head -c "$TOOL_OUTPUT_MAX"
+    [[ -d $path ]] || { printf 'error: not a directory: %s' "$path"; return 1; }
+    # compgen instead of find(1): same answer for the patterns a model actually uses
+    # (**/x via globstar), and bash is the one dependency guaranteed to be here.
+    (
+        cd -- "$path" 2>/dev/null || exit 1
+        shopt -s globstar nullglob dotglob
+        compgen -G "$pattern" | grep -v '/\.git/' | head -n 300
+    ) | head -c "$TOOL_OUTPUT_MAX"
 }
 
 t_run_shell() {
@@ -365,7 +509,7 @@ t_run_shell() {
     return 0
 }
 
-t_get_current_datetime() { date -Is; }
+t_get_current_datetime() { date +%Y-%m-%dT%H:%M:%S%z; }
 
 run_tool() {
     local name=$1 args=$2 kind
@@ -466,7 +610,11 @@ stream_call() {
     local rc=${PIPESTATUS[0]} filter_rc=${PIPESTATUS[1]}
     explain_curl "$rc" || return 1
     local status
-    status=$(head -n 1 "$headers" 2>/dev/null | awk '{print $2}')
+    status=""
+    if [[ -f $headers ]]; then
+        local _proto
+        read -r _proto status _ < <(head -n 1 "$headers")
+    fi
     if [[ ${status:-0} =~ ^[0-9]+$ ]] && (( status >= 400 )); then
         fail "[http] the provider returned $status"
         [[ -s $STATE_DIR/last_curl_err.txt ]] && head -c 400 "$STATE_DIR/last_curl_err.txt" >&2
@@ -586,7 +734,7 @@ dispatch() {
     rest=${line#"$name"}
     rest=${rest# }
     handler="c_$(cmd_name_of "$name")"
-    if [[ -z $(cmd_rows | awk -F'|' -v n="$name" '$1==n') ]]; then
+    if ! cmd_lookup "$name" >/dev/null; then
         fail "unknown command: $name  (.help lists them)"
         return 1
     fi
@@ -634,12 +782,12 @@ self_test() {
         declare -F "c_$(cmd_name_of "$rowcmd")" >/dev/null || documented_missing=1
     done < <(cmd_rows)
     check "every documented command has a handler" test "$documented_missing" -eq 0
-    for name in $(declare -F | awk '{print $3}' | grep '^c_' | grep -v '^c_(help|q|clear)$'); do
-        local asdot
-        asdot=".$(cmd_name_of "${name#c_}" | tr '_' '-')"
+    local asdot
+    for name in $(compgen -A function | grep '^c_'); do
+        asdot=".$(cmd_name_of "${name#c_}")"; asdot=${asdot//_/-}
         # .q is one letter; reconstruct those by hand is not worth it.
         [[ $asdot == ._q ]] && continue
-        cmd_rows | awk -F'|' -v n="$asdot" '$1==n{found=1} END{exit(found?0:1)}' || undocumented=1
+        cmd_lookup "$asdot" >/dev/null || undocumented=1
     done
     check "every handler is documented" test "$undocumented" -eq 0
 
@@ -676,7 +824,9 @@ PY
     check "read_file returns the file" bash -c '[[ "$1" == *there* ]]' _ "$(t_read_file "{\"path\":\"$tmpdir/t.txt\"}")"
     check "read_file bounds the lines" bash -c '[[ "$1" != *there* ]]' _ "$(t_read_file "{\"path\":\"$tmpdir/t.txt\",\"limit\":1}")"
     t_write_file "{\"path\":\"$tmpdir/w.txt\",\"content\":\"a\\nb\\n\"}" >/dev/null
-    check "write_file keeps the bytes exactly" test "$(wc -c < "$tmpdir/w.txt" | tr -d ' ')" = "4"
+    local written
+    written=$(wc -c < "$tmpdir/w.txt"); written=${written//[[:space:]]/}
+    check "write_file keeps the bytes exactly" test "$written" = "4"
     t_write_file "{\"path\":\"$tmpdir/w2.txt\",\"content\":\"aaa\"}" >/dev/null
     check "edit_file applies a unique edit" bash -c '[[ "$1" == *edited* ]]' _ "$(t_edit_file "{\"path\":\"$tmpdir/w2.txt\",\"old_text\":\"aaa\",\"new_text\":\"bbb\"}")"
     check "edit_file wrote the new text" bash -c '[[ "$(cat "$1")" == bbb ]]' _ "$tmpdir/w2.txt"

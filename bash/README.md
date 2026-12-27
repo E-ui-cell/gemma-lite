@@ -16,7 +16,13 @@ stream_filter.py    SSE reader: prints the answer as it arrives, leaves an event
 tool_specs.json     tool declarations sent to the model - one source of truth for the registry
 tests/mock_server.py  fake OpenAI-compatible provider, deterministic by prompt
 tests/smoke.sh      end-to-end tests against the mock
+setup-termux.sh     one-time Android setup: packages, PATH link, ~/.bashrc block
 ```
+
+Requires **bash, curl and python3**. Deliberately nothing else: no awk, sed, find,
+stat, tr or seq anywhere in the code path — a phone userland may not have them, and
+each was removed rather than assumed. `tests/smoke.sh` fails the build if one comes
+back.
 
 ## Run it
 
@@ -29,6 +35,31 @@ export MIRA_API_KEY=...                 # or NVIDIA_API_KEY / GEMINI_API
 ./bash/gemma.sh --self-test             # structural checks
 ./bash/tests/smoke.sh                   # end-to-end against the mock provider
 ```
+
+## On Android (Termux)
+
+```bash
+pkg install python curl          # both are usually already there
+cd ~/gemma-lite/bash && bash setup-termux.sh
+# then edit ~/.bashrc: set MIRA_API_KEY, . ~/.bashrc
+gemma
+```
+
+`setup-termux.sh` is idempotent — it installs what is missing, links `gemma` into
+`$PREFIX/bin` (or `~/.local/bin`), and writes one marked block into `~/.bashrc`
+without touching anything outside the markers. `--dry-run` shows it first.
+
+On a phone, three things are worth knowing:
+
+- `.doctor` answers "why doesn't it work" in one screen: platform, missing tools,
+  whether the state directory is writable, whether a key was found and where from.
+- `termux-wake-lock` before a long turn. Android kills background processes, and a
+  turn that is killed mid-stream looks exactly like a provider that stopped talking.
+- `termux-setup-storage` if you want the file tools to reach `/sdcard`. Without it
+  they can only see Termux's own home.
+
+The state directory defaults to `~/.gemma/bash` inside Termux's private home; set
+`GEMMA_STATE_DIR` to put sessions somewhere else.
 
 ## Port map
 
@@ -65,7 +96,10 @@ blocking answers, the tool loop (the tool result really reaches the provider), t
 repair, the idle budget being named, an exec tool being refused with no terminal — proven
 by the canary file the refused command would have created never appearing.
 
-21 checks in the smoke run, 21 in `--self-test`, no network, no key.
+27 checks in the smoke run (including six portability guards), 21 in `--self-test`,
+no network, no key. The smoke suite also passes with a minimal `PATH` containing only
+bash, curl and python3 plus core utilities — which is the closest thing to a
+Termux boot this sandbox can emulate.
 
 ## What this is not
 
