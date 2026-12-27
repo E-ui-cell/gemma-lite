@@ -45,7 +45,7 @@ function Get-GemmaBootReport {
     # Two numbers the user waits for, kept apart: the host (powershell.exe starting, .NET
     # loading, this file compiling - not ours to optimise) and the script. Then the script's own
     # split: inside a module, or in the entry file and 90-main's own body.
-    param([string]$Prefix = '')
+    param([string]$Prefix = '', [switch]$All)
     $close = if ($Prefix) { ']' } else { '' }
     $lines = New-Object System.Collections.Generic.List[string]
     $hostMs = [int]$script:GemmaBootHostMs
@@ -59,7 +59,15 @@ function Get-GemmaBootReport {
     if ($files -eq 0) { return @($lines) }
     [void]$lines.Add(('{0}  {1} module(s) {2} ms, entry + main body {3} ms{4}' -f $Prefix, $files, $inModules, [Math]::Max(0, $scriptMs - $inModules), $close))
     try {
-        $slowest = @($script:GemmaModuleMs.GetEnumerator() | Sort-Object -Property Value -Descending | Select-Object -First 5 | ForEach-Object { '{0} {1}' -f ([string]$_.Key -replace '\.ps1$', ''), [int]$_.Value })
+        # Size next to time: a module that is slow in proportion to its bytes is parse, one that
+        # is not is execution - and those have different fixes.
+        $shownModules = if ([bool]$All) { $script:GemmaModuleMs.GetEnumerator() | Sort-Object -Property Value -Descending } else { $script:GemmaModuleMs.GetEnumerator() | Sort-Object -Property Value -Descending | Select-Object -First 5 }
+        $slowest = @($shownModules | ForEach-Object {
+            $moduleName = [string]$_.Key -replace '\.ps1$', ''
+            $moduleKb = 0
+            try { $moduleKb = [int]$script:GemmaModuleKb[$_.Key] } catch { }
+            if ($moduleKb -gt 0) { '{0} {1}ms/{2}KB' -f $moduleName, [int]$_.Value, $moduleKb } else { '{0} {1}ms' -f $moduleName, [int]$_.Value }
+        })
         if ($slowest.Count -gt 0) { [void]$lines.Add(('{0}  slowest: {1}{2}' -f $Prefix, ($slowest -join ', '), $close)) }
     } catch { }
     return @($lines)
@@ -80,7 +88,7 @@ if ([bool]$MIRA_BOOT_TIMING) {
 }
 if ([bool]$script:BootOnlyRequested) {
     # Always printed, regardless of the knob: this switch exists to be measured.
-    foreach ($bootLine in @(Get-GemmaBootReport -Prefix '')) { Write-Host $bootLine }
+    foreach ($bootLine in @(Get-GemmaBootReport -Prefix '' -All)) { Write-Host $bootLine }
     return
 }
 

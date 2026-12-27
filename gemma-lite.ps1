@@ -65,6 +65,7 @@ $script:GemmaLibModules = @(
 # 90-main ends in the interactive loop and the loader never returns. It printed 0 ms for years
 # of runs. A number that cannot change is worse than no number: it reads as "parsing is free".
 $script:GemmaModuleMs = New-Object System.Collections.Specialized.OrderedDictionary
+$script:GemmaModuleKb = New-Object System.Collections.Specialized.OrderedDictionary
 $script:GemmaLibLoadMs = 0
 foreach ($script:GemmaLibModule in $script:GemmaLibModules) {
     # The self test is a development file: 27 KB of checks that a normal run never executes, so a
@@ -75,6 +76,7 @@ foreach ($script:GemmaLibModule in $script:GemmaLibModules) {
     if (-not [IO.File]::Exists($script:GemmaLibPath)) {
         throw "gemma-lite: missing module $($script:GemmaLibPath). Run gemma-lite.ps1 from its own folder so lib\ sits next to it."
     }
+    $script:GemmaModuleKb[$script:GemmaLibModule] = [int](([Math]::Round((New-Object IO.FileInfo($script:GemmaLibPath)).Length / 1KB)))
     $script:GemmaModuleStartMs = $script:GemmaBootWatch.Elapsed.TotalMilliseconds
     . $script:GemmaLibPath
     $script:GemmaModuleMs[$script:GemmaLibModule] = [int]($script:GemmaBootWatch.Elapsed.TotalMilliseconds - $script:GemmaModuleStartMs)

@@ -387,12 +387,33 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\gemma-lite.ps1 -p 'hi' -Dr
 Start-up cost is measured separately, because it is a product feature on the target platform:
 
 ```powershell
-# one dim line at startup: total boot ms and the module-parse share
+# one dim line at startup: total boot ms split into host and script
 $env:MIRA_BOOT_TIMING = 'true'
+# the same split, every module listed with its ms and its size, then exit
+powershell -NoProfile -ExecutionPolicy Bypass -File .\gemma-lite.ps1 -BootOnly
 ```
 
 `.debug` always reports it. If a change pushes boot time up, that is a regression in the same
 class as a failing check, not a minor inconvenience.
+
+**A measurement that cannot change is not a measurement.** Until build `r2026-12-27.30` the module
+share read `0 ms` on every run: the figure was assigned after the loader loop, and `90-main` ends
+in `while ($true)`, so the loop never returned and the assignment never ran. `[int]$null` is `0`,
+and `0` reads as "parsing is free" — the conclusion that was drawn from it. The figure is now
+taken inside the loop, and a self-test check fails if it is zero again.
+
+The report separates the three costs, because they have different owners:
+
+| segment | what it is | who can reduce it |
+| --- | --- | --- |
+| host ms | `powershell.exe` start, .NET load, compiling the entry file | the launcher (`-NoProfile`), the OS, nothing in this code |
+| module ms | parse + top-level execution of each `lib\` file | file count, file size, work done at load |
+| entry + main body | the entry script and whatever `90-main` does before the prompt | code |
+
+Reading the `-BootOnly` table: a module whose ms is proportional to its KB is parse (fix: fewer
+bytes). A module that is slow while small is doing work at load (fix: move it behind the first
+use). If every module costs about the same regardless of size, the cost is per-file open
+(Defender scanning twelve files on a cold Win7 disk) — the fix then is fewer files, not less code.
 
 What these catch: structural drift (a tool declared but not dispatched, a command with no
 handler, a lost module, an undefined call, a 5.1-incompatible construct, a knob nobody reads),
