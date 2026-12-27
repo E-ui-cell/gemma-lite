@@ -288,14 +288,80 @@ function Repair-GemmaMessages {
             }
         }
         if ($missing.Count -gt 0) {
+            # The stub must land in a user turn: a functionResponse part inside a
+            # model turn is not a transcript the provider accepts, and the previous
+            # version wrote exactly that, so repair produced an invalid history.
             $stubParts = New-Object System.Collections.Generic.List[object]
             foreach ($mId in $missing) {
-                [void]$stubParts.Add(@{ functionResponse = @{ id = $mId; name = 'cancelled'; response = @{ output = '[CANCELLED: no result recorded for this tool call.]' } } })
+                $callName = 'cancelled'
+                foreach ($part in @($turn.parts)) {
+                    if ($null -ne $part -and $null -ne $part.functionCall -and [string]$part.functionCall.id -eq $mId -and -not [string]::IsNullOrWhiteSpace([string]$part.functionCall.name)) {
+                        $callName = [string]$part.functionCall.name
+                        break
+                    }
+                }
+                [void]$stubParts.Add(@{ functionResponse = @{ id = $mId; name = $callName; response = @{ output = '[CANCELLED: no result recorded for this call]' } } })
                 $repaired++
             }
-            $History[$i] = @{ role = $turn.role; parts = @(@($turn.parts) + @($stubParts.ToArray())) }
+            $stubArray = @($stubParts.ToArray())
+            $nextIdx = $i + 1
+            $mergedIntoNext = $false
+            if ($nextIdx -lt $History.Count) {
+                $nextTurn = $History[$nextIdx]
+                if ($null -ne $nextTurn -and [string]$nextTurn.role -eq 'user') {
+                    $nextHasResponses = $false
+                    foreach ($np in @($nextTurn.parts)) {
+                        if ($null -ne $np -and $null -ne $np.functionResponse) { $nextHasResponses = $true; break }
+                    }
+                    if ($nextHasResponses) {
+                        $History[$nextIdx] = @{ role = 'user'; parts = @(@($nextTurn.parts) + $stubArray) }
+                        $mergedIntoNext = $true
+                    }
+                }
+            }
+            if (-not $mergedIntoNext) {
+                $stubTurn = @{ role = 'user'; parts = $stubArray }
+                if ($nextIdx -ge $History.Count) { [void]$History.Add($stubTurn) }
+                else { $History.Insert($nextIdx, $stubTurn) }
+                $i++
+            }
         }
     }
+
+    # Pass 3: a functionResponse part inside a model turn is not a legal transcript,
+    # and builds before this one wrote exactly that when repairing. Move any such
+    # parts into a user turn so old session files heal on load instead of failing at
+    # the provider.
+    for ($i = $FromIndex; $i -lt $History.Count; $i++) {
+        $turn = $History[$i]
+        if ($null -eq $turn -or [string]$turn.role -ne 'model' -or $null -eq $turn.parts) { continue }
+        $movedParts = New-Object System.Collections.Generic.List[object]
+        $keptParts = New-Object System.Collections.Generic.List[object]
+        foreach ($part in @($turn.parts)) {
+            if ($null -ne $part -and $null -ne $part.functionResponse) { [void]$movedParts.Add($part) }
+            else { [void]$keptParts.Add($part) }
+        }
+        if ($movedParts.Count -eq 0) { continue }
+        $repaired += $movedParts.Count
+        if ($keptParts.Count -eq 0) {
+            $History.RemoveAt($i)
+            $i--
+            continue
+        }
+        $History[$i] = @{ role = 'model'; parts = @($keptParts.ToArray()) }
+        $moveIdx = $i + 1
+        $moveMerged = $false
+        if ($moveIdx -lt $History.Count -and $null -ne $History[$moveIdx] -and [string]$History[$moveIdx].role -eq 'user') {
+            $History[$moveIdx] = @{ role = 'user'; parts = @(@($movedParts.ToArray()) + @($History[$moveIdx].parts)) }
+            $moveMerged = $true
+        }
+        if (-not $moveMerged) {
+            $moveTurn = @{ role = 'user'; parts = @($movedParts.ToArray()) }
+            if ($moveIdx -ge $History.Count) { [void]$History.Add($moveTurn) }
+            else { $History.Insert($moveIdx, $moveTurn); $i++ }
+        }
+    }
+
     return $repaired
 }
 # Short interactive entry points: -p asks Mira; -e generates a command without running it.

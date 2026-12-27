@@ -95,6 +95,20 @@ function Invoke-GemmaSelfTest {
         Test-One -Name 'Repair-GemmaMessages runs' -Ok $false -Detail $_.Exception.Message
     }
 
+    # ---- 4b. legacy shape: the old repair wrote stubs inside the model turn
+    try {
+        $legacy = New-Object System.Collections.ArrayList
+        [void]$legacy.Add(@{ role = 'user'; parts = @(@{ text = 'do it' }) })
+        [void]$legacy.Add(@{ role = 'model'; parts = @(@{ functionCall = @{ id = 'h1'; name = 'read_file'; args = @{} } }, @{ functionResponse = @{ id = 'h1'; name = 'read_file'; response = @{ output = 'x' } } }) })
+        [void]$legacy.Add(@{ role = 'model'; parts = @(@{ text = 'done' }) })
+        $legacyRepaired = 0
+        try { $legacyRepaired = [int](Repair-GemmaMessages -History $legacy -FromIndex 0) } catch { $legacyRepaired = 0 }
+        $legacyProblems = @(Assert-GemmaHistory -History $legacy)
+        Test-One -Name 'Repair-GemmaMessages heals a stub left in a model turn' -Ok ($legacyRepaired -ge 1 -and $legacyProblems.Count -eq 0) -Detail ('repaired ' + $legacyRepaired + ', problems ' + $legacyProblems.Count)
+    } catch {
+        Test-One -Name 'legacy transcript repair runs' -Ok $false -Detail $_.Exception.Message
+    }
+
     # ---- 5. token-budgeted retention
     try {
         $script:Contents = New-Object System.Collections.ArrayList
