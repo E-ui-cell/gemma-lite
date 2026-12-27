@@ -297,3 +297,17 @@ function Test-GemmaSseFallbackEligible {
     }
     return $true
 }
+
+# -Model / -Provider from the command line, applied once the catalogue helpers and
+# the resolver exist. 'provider:model' sets both; a bare model keeps the provider.
+if (-not [string]::IsNullOrWhiteSpace([string]$script:CliModel)) {
+    try {
+        $cliModelSpec = ([string]$script:CliModel).Trim()
+        if ($cliModelSpec -match '^([a-z]+):(.+)$') {
+            $script:Provider = ([string]$Matches[1]).Trim().ToLowerInvariant()
+            $script:MODEL = ([string]$Matches[2]).Trim()
+        } else {
+            $script:MODEL = $cliModelSpec -replace '^models/', ''
+        }
+    } catch { }
+}

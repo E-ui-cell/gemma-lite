@@ -8,6 +8,10 @@ param(
     [switch]$Resume,
     # Load every module, then run the built-in behavioural self test and exit.
     [switch]$SelfTest,
+    # Per-run overrides for scripted use: -Provider antigravity -Model gemini-3-flash
+    # (or -Model provider:model). They beat the configured defaults, nothing else.
+    [string]$Model,
+    [string]$Provider,
     [Parameter(ValueFromRemainingArguments = $true)][string[]]$RemainingArgs
 )
 
@@ -18,6 +22,8 @@ param(
 # exactly as before the split. Keep this script to bootstrapping only.
 # ==============================================================================
 $script:SelfTestRequested = [bool]$SelfTest
+$script:CliModel = [string]$Model
+$script:CliProvider = [string]$Provider
 $script:GemmaRoot = $PSScriptRoot
 if ([string]::IsNullOrWhiteSpace([string]$script:GemmaRoot)) { $script:GemmaRoot = (Get-Location).ProviderPath }
 $script:GemmaLibModules = @(

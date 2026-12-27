@@ -30,7 +30,7 @@ $script:LastAnswer = ''
 $script:LastError = ''
 $script:LastFailureKind = ''
 # Bumped whenever behaviour changes, so a run against a stale checkout is obvious.
-$script:GemmaBuildTag = 'r2026-12-27.7'
+$script:GemmaBuildTag = 'r2026-12-27.8'
 $script:LastToolRounds = 0
 $script:LastStarted = Get-Date
 $script:LastExitCode = 0
@@ -333,6 +333,10 @@ $script:SseStreamFailedOnce = $false                       # auto-fallback flag 
 $script:AgenticWebSearchEnabled = [bool]$MIRA_ENABLE_AGENTIC_WEB_SEARCH
 $script:VerboseOutput = [bool]$MIRA_DEFAULT_VERBOSE
 $script:Provider = $MIRA_DEFAULT_PROVIDER
+# -Provider wins over the configured default so a scripted run does not need config.
+if (-not [string]::IsNullOrWhiteSpace([string]$script:CliProvider)) {
+    $script:Provider = ([string]$script:CliProvider).Trim().ToLowerInvariant()
+}
 $script:Effort = $MIRA_DEFAULT_EFFORT
 $script:ExecutionPermission = $MIRA_DEFAULT_PERMISSION
 $script:InApprovedPowerShellTool = $false
