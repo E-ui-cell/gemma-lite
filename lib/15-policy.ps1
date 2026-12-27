@@ -233,6 +233,23 @@ function Read-GemmaApprovalKey {
         }
     }
 }
+function Get-GemmaToolGate {
+    # What would happen if the model called this tool right now: 'auto' runs without a
+    # prompt, 'ask' puts up the A/W/D dialog, 'deny' is refused outright. One rule, used
+    # by both .tools and the approval path, so the table cannot drift from the behaviour
+    # it claims to describe.
+    param([string]$ToolName)
+    if ([string]::IsNullOrWhiteSpace($ToolName)) { return 'ask' }
+    $kind = [string](Get-GemmaToolKind -ToolName $ToolName)
+    # Read-only mode first: it is a promise about the machine, and it survives autopilot.
+    if ($script:ReadOnlyMode -and ($kind -eq 'write' -or $kind -eq 'exec' -or $kind -eq 'screen')) { return 'deny' }
+    # Autopilot executes everything without confirmation, so 'ask' would be a lie here.
+    if ($script:ExecutionPermission -ne 'ask') { return 'auto' }
+    if ($script:GemmaAutoApproveTools -contains $ToolName) { return 'auto' }
+    if ($kind -eq 'read') { return 'auto' }
+    return 'ask'
+}
+
 function Test-GemmaToolApproval {
     param([string]$ToolName, $ToolArgs, [string]$Detail = '')
     # Returns $true (execute) or $false (deny). Never throws.

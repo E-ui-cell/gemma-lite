@@ -456,11 +456,10 @@ while ($true) {
             $spec = $script:GemmaToolSpec[$tk]
             $argsText = if (@($spec.Required).Count -gt 0) { '<' + (@($spec.Required) -join '> <') + '>' } else { '-' }
             # The gate column is the security-relevant part: 'auto' runs without a
-            # prompt, 'ask' honours .permission, 'deny' means read-only mode blocks it.
-            $gate = 'ask'
-            if ($script:GemmaAutoApproveTools -contains [string]$tk) { $gate = 'auto' }
-            elseif ([string]$spec.Kind -eq 'read') { $gate = 'auto' }
-            elseif ($script:ReadOnlyMode -and ([string]$spec.Kind -eq 'write' -or [string]$spec.Kind -eq 'exec' -or [string]$spec.Kind -eq 'screen')) { $gate = 'deny' }
+            # prompt, 'ask' shows the A/W/D dialog, 'deny' means the tool is refused.
+            # Computed by the same function the approval path uses, so the table cannot
+            # promise something the runtime does not do.
+            $gate = [string](Get-GemmaToolGate -ToolName ([string]$tk))
             $gateColour = 'Gray'
             if ($gate -eq 'deny') { $gateColour = 'DarkRed' }
             elseif ($gate -eq 'auto') { $gateColour = 'DarkGreen' }
@@ -471,6 +470,7 @@ while ($true) {
         }
         Write-Host ''
         if ($script:ReadOnlyMode) { Write-Host '  (.readonly is on: write, exec and screen tools are denied)' -ForegroundColor DarkYellow }
+        if ($script:ExecutionPermission -ne 'ask') { Write-Host ('  (permission mode is {0}: every tool above runs unconfirmed, which is why the gate column reads auto)' -f [string]$script:ExecutionPermission) -ForegroundColor DarkYellow }
         if ([string]$MIRA_TOOL_PROFILE -eq 'core') { Write-Host '  ($MIRA_TOOL_PROFILE = core: only the core tools are declared to the model; the rest stay listed here)' -ForegroundColor DarkYellow }
         Write-Host '' 
         continue

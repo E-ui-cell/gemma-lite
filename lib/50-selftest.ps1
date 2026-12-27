@@ -228,6 +228,28 @@ function Invoke-GemmaSelfTest {
         Test-One -Name 'tool profile selection runs' -Ok $false -Detail $_.Exception.Message
     }
 
+    # ---- 8c. the gate column tells the truth about each mode
+    try {
+        $savedPermission = [string]$script:ExecutionPermission
+        $savedReadOnly = [bool]$script:ReadOnlyMode
+        $script:ExecutionPermission = 'ask'
+        $script:ReadOnlyMode = $false
+        Test-One -Name 'gate: read_file is auto in ask mode' -Ok ((Get-GemmaToolGate -ToolName 'read_file') -eq 'auto')
+        Test-One -Name 'gate: write_file asks in ask mode' -Ok ((Get-GemmaToolGate -ToolName 'write_file') -eq 'ask')
+        Test-One -Name 'gate: screenshot asks in ask mode' -Ok ((Get-GemmaToolGate -ToolName 'screenshot') -eq 'ask')
+        Test-One -Name 'gate: web_search asks in ask mode' -Ok ((Get-GemmaToolGate -ToolName 'web_search') -eq 'ask')
+        $script:ExecutionPermission = 'autopilot'
+        Test-One -Name 'gate: autopilot runs write_file unconfirmed' -Ok ((Get-GemmaToolGate -ToolName 'write_file') -eq 'auto')
+        $script:ExecutionPermission = 'ask'
+        $script:ReadOnlyMode = $true
+        Test-One -Name 'gate: read-only denies write_file' -Ok ((Get-GemmaToolGate -ToolName 'write_file') -eq 'deny')
+        Test-One -Name 'gate: read-only still allows read_file' -Ok ((Get-GemmaToolGate -ToolName 'read_file') -eq 'auto')
+        $script:ExecutionPermission = $savedPermission
+        $script:ReadOnlyMode = $savedReadOnly
+    } catch {
+        Test-One -Name 'tool gate runs' -Ok $false -Detail $_.Exception.Message
+    }
+
     # ---- 9. tool registry and policy wiring
     try {
         $specCount = $script:GemmaToolSpec.Count
