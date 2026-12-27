@@ -441,6 +441,22 @@ while ($true) {
         Write-Host ("  prompt tokens    : {0}" -f [int]$script:SessionPromptTokens) -ForegroundColor Gray
         Write-Host ("  completion tokens: {0}" -f [int]$script:SessionCompletionTokens) -ForegroundColor Gray
         Write-Host ("  last request     : {0} prompt token(s)" -f [int]$script:LastPromptTokens) -ForegroundColor Gray
+        if ([int]$script:LastPromptEstimate -gt 0) {
+            $estErr = ''
+            if ([int]$script:LastPromptTokens -gt 0) {
+                $estPct = [Math]::Round((100.0 * ([int]$script:LastPromptTokens - [int]$script:LastPromptEstimate)) / [int]$script:LastPromptTokens, 1)
+                # Word the direction, not just the magnitude: 'low' means the estimate
+                # under-counts and the real budget is smaller than the knob says.
+                $estDir = if ($estPct -ge 0) { 'low' } else { 'high' }
+                $estErr = (' (actual {0}; the estimate ran {1}% {2})' -f [int]$script:LastPromptTokens, [Math]::Abs($estPct), $estDir)
+            }
+            Write-Host ("  estimate         : ~{0} prompt token(s){1}" -f [int]$script:LastPromptEstimate, $estErr) -ForegroundColor Gray
+        }
+        if ([long]$script:EstimateSampleTokens -gt 0) {
+            # chars-per-token actually observed, which is what the budget knobs assume.
+            $charsPerToken = [Math]::Round(([double]$script:EstimateSampleChars / [double]$script:EstimateSampleTokens), 2)
+            Write-Host ("  calibration      : {0} chars/token over {1} request(s) (budgets assume 4)" -f $charsPerToken, [int]$script:EstimateSampleRounds) -ForegroundColor Gray
+        }
         continue
     }
 
@@ -976,6 +992,12 @@ public static class GemmaNativeWindowsDpi {
     # function-call rounds, so the final header reports total request time.
     $turnStopwatch = [Diagnostics.Stopwatch]::StartNew()
     $script:SessionPromptTokens = [int]$script:SessionPromptTokens
+    # Estimate-vs-actual counters for .stats: compaction and the budget knobs run on a
+    # chars/4 estimate, so its error is worth measuring rather than assuming.
+    $script:LastPromptEstimate = [int]$script:LastPromptEstimate
+    $script:EstimateSampleRounds = [int]$script:EstimateSampleRounds
+    $script:EstimateSampleChars = [long]$script:EstimateSampleChars
+    $script:EstimateSampleTokens = [long]$script:EstimateSampleTokens
     $script:SessionCompletionTokens = [int]$script:SessionCompletionTokens
     $script:SessionTurns = [int]$script:SessionTurns
     $script:GemmaToolSignatures = @{}
@@ -1172,6 +1194,13 @@ public static class GemmaNativeWindowsDpi {
             $script:DryRunRequested = $false   # report once, not once per tool round
             break
         }
+
+        # Estimate kept alongside the request so .stats can compare it with the token
+        # count the provider reports. Compaction and the budget knobs run on estimates,
+        # so a systematic error here is worth seeing rather than assuming away.
+        try {
+            $script:LastPromptEstimate = [int]([Text.Encoding]::UTF8.GetByteCount($jsonPayload) / 4)
+        } catch { $script:LastPromptEstimate = 0 }
 
         $oldTreatControlCAsInput = $null
         $runspace = $null
@@ -1565,6 +1594,14 @@ public static class GemmaNativeWindowsDpi {
             # recovery path below, which trims whole oldest turns and retries.
             if ($null -ne $response.usageMetadata -and $null -ne $response.usageMetadata.promptTokenCount) {
                 $script:LastPromptTokens = [int]$response.usageMetadata.promptTokenCount
+                # Track the estimate against what was actually billed. Only the first
+                # round of a turn is a clean comparison: later rounds carry tool results
+                # that were not part of the estimate.
+                if ([int]$script:LastPromptEstimate -gt 0 -and $turnPromptTokens -eq 0) {
+                    $script:EstimateSampleRounds = [int]$script:EstimateSampleRounds + 1
+                    $script:EstimateSampleChars = [long]$script:EstimateSampleChars + ([long]$script:LastPromptEstimate * 4)
+                    $script:EstimateSampleTokens = [long]$script:EstimateSampleTokens + [long]$script:LastPromptTokens
+                }
             }
             # Cached prompt tokens (provider prompt cache hits) feed .stats.
             if ($null -ne $response.usageMetadata -and $null -ne $response.usageMetadata.cachedContentTokenCount) {
