@@ -24,8 +24,9 @@ function Invoke-GemmaRunCommandsTool {
     if (-not (Test-GemmaToolApproval -ToolName 'run_commands' -ToolArgs @{ commands = ($real -join ' ; ') } -Detail ($detail -join [Environment]::NewLine))) {
         return @{ approved = $false; output = 'DENIED: the user did not approve this command batch (run_commands).' }
     }
+    # Same contract as run_powershell: $MIRA_TOOL_TIMEOUT_SEC = 0 means no limit. A
+    # silent 300s cap here would contradict the message the other tool prints.
     if ($TimeoutSeconds -le 0) { $TimeoutSeconds = [int]$MIRA_TOOL_TIMEOUT_SEC }
-    if ($TimeoutSeconds -le 0) { $TimeoutSeconds = 300 }
 
     $lines = New-Object System.Collections.Generic.List[string]
     $n = 0
@@ -40,13 +41,21 @@ function Invoke-GemmaRunCommandsTool {
     }
     $procResult = Invoke-GemmaToolProcess -Command ($lines -join [Environment]::NewLine) -TimeoutSeconds $TimeoutSeconds
     $output = [string]$procResult.output
-    if ([bool]$procResult.timed_out) { $output += [Environment]::NewLine + "[run_commands: killed after $([int]$TimeoutSeconds)s - the batch shares one timeout]" }
+    if ([bool]$procResult.timed_out) { $output += [Environment]::NewLine + "[run_commands: killed after $([int]$TimeoutSeconds)s - the whole batch shares one timeout. Raise `$MIRA_TOOL_TIMEOUT_SEC, or set it to 0 for no limit.]" }
     if ([bool]$procResult.cancelled) { $output += [Environment]::NewLine + '[run_commands: cancelled by Ctrl+C, the batch was killed]' }
     $finalCwd = [string]$procResult.final_cwd
     if (-not [string]::IsNullOrWhiteSpace($finalCwd) -and $finalCwd -ne (Get-Location).ProviderPath) {
         try { if (Test-Path -LiteralPath $finalCwd -PathType Container) { Set-Location -LiteralPath $finalCwd } } catch { }
     }
-    return @{ approved = $true; output = $output; exit_code = $procResult.exit_code; commands_run = $real.Count; current_location = (Get-Location).Path }
+    # A killed batch did not run every command, so do not claim it did: report the
+    # number requested and let 'timed_out'/'cancelled' say how far it got.
+    $batchResult = @{ approved = $true; output = $output; exit_code = $procResult.exit_code; current_location = (Get-Location).Path }
+    if ([bool]$procResult.timed_out -or [bool]$procResult.cancelled) {
+        $batchResult.commands_requested = $real.Count
+    } else {
+        $batchResult.commands_run = $real.Count
+    }
+    return $batchResult
 }
 
 # ==============================================================================

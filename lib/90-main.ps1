@@ -918,7 +918,7 @@ public static class GemmaNativeWindowsDpi {
         },
         @{
             name = "run_commands"
-            description = "Run several independent PowerShell commands in one call: one approval, one child process, one timeout. Output is sectioned per command and a failure in one does not stop the others."
+            description = "Run several independent PowerShell commands in one call: one approval, one child process, one timeout. Output is sectioned per command; a non-terminating error in one does not stop the others, while a throw or exit does."
             parameters = @{ type = "object"; properties = @{ commands = @{ type = "string"; description = "One command per line; each line runs separately. Use run_powershell for a multi-line script." }; timeout_seconds = @{ type = "integer"; description = "Whole-batch timeout; defaults to the tool timeout." } }; required = @("commands") }
         },
         @{
