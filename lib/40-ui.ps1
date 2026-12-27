@@ -7,7 +7,7 @@
 # Mira owns the console input buffer through Read-GemLineFallback.
 $script:UsePSReadLine = $false
 
-$script:GemCommands = @('.q','.clear','.diff','.file','.text','.save','.undo','.tools','.retry','.edit','.last','.copy','.usage','.stats','.plan','.models','.sessions','.exportsession','.loadsession','.shot','.model','.effort','.verbose','.sse','.auth','.grounding','.ask','.autopilot','.readonly','.skills','.skill')
+$script:GemCommands = @('.q','.clear','.diff','.file','.text','.save','.undo','.tools','.retry','.edit','.history','.last','.copy','.usage','.stats','.plan','.models','.sessions','.exportsession','.loadsession','.shot','.model','.effort','.verbose','.sse','.auth','.grounding','.ask','.autopilot','.readonly','.skills','.skill')
 
 function Get-GemCommands([string]$p) {
     @(

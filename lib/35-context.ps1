@@ -616,6 +616,64 @@ $script:MiraInputHistory = [System.Collections.Generic.List[string]]::new()
 $script:MiraHistoryIndex = -1
 $script:MiraHistoryDraft = ''
 $script:MiraHistoryMax = $MIRA_MAX_HISTORY
+
+# EDIT-J1: absolute path of the on-disk history, or $null when persistence is off.
+function Get-GemmaHistoryPath {
+    if (-not [bool]$MIRA_HISTORY_PERSIST) { return $null }
+    if ([string]::IsNullOrWhiteSpace([string]$MIRA_INPUT_HISTORY_FILE)) { return $null }
+    $hp = [string]$MIRA_INPUT_HISTORY_FILE
+    if (-not [IO.Path]::IsPathRooted($hp)) { $hp = Join-Path (Get-Location).ProviderPath $hp }
+    return $hp
+}
+
+# Append one accepted prompt. Multi-line input is flattened so the file stays
+# one entry per line; a failure here must never interrupt the session.
+function Add-GemmaHistoryEntry {
+    param([string]$Text)
+    if ([string]::IsNullOrWhiteSpace($Text)) { return }
+    [void]$script:MiraInputHistory.Add($Text)
+    $histPath = Get-GemmaHistoryPath
+    if ([string]::IsNullOrWhiteSpace([string]$histPath)) { return }
+    try {
+        $flat = ($Text -replace "[`r`n]+", ' / ').Trim()
+        if ([string]::IsNullOrWhiteSpace($flat)) { return }
+        if ($flat.Length -gt 4000) { $flat = $flat.Substring(0, 4000) }
+        $histDir = Split-Path -Parent $histPath
+        if ($histDir -and -not (Test-Path -LiteralPath $histDir)) { [void](New-Item -ItemType Directory -Path $histDir -Force) }
+        [IO.File]::AppendAllText($histPath, ($flat + [Environment]::NewLine), (New-Object System.Text.UTF8Encoding($false)))
+        $script:HistoryAppendCount = [int]$script:HistoryAppendCount + 1
+        # Keep the file bounded without reading it on every single turn.
+        if (($script:HistoryAppendCount % 25) -eq 0) {
+            $all = @(Get-Content -LiteralPath $histPath -ErrorAction SilentlyContinue)
+            $cap = [Math]::Max(50, [int]$MIRA_HISTORY_FILE_MAX_LINES)
+            if ($all.Count -gt $cap) {
+                $tail = @($all | Select-Object -Last $cap)
+                [IO.File]::WriteAllLines($histPath, $tail, (New-Object System.Text.UTF8Encoding($false)))
+            }
+        }
+    } catch { }
+}
+
+# Seed the in-memory history from the previous sessions.
+function Import-GemmaHistory {
+    $histPath = Get-GemmaHistoryPath
+    if ([string]::IsNullOrWhiteSpace([string]$histPath)) { return 0 }
+    if (-not (Test-Path -LiteralPath $histPath)) { return 0 }
+    $loaded = 0
+    try {
+        foreach ($entry in @(Get-Content -LiteralPath $histPath -ErrorAction Stop)) {
+            $e = ([string]$entry).Trim()
+            if ([string]::IsNullOrWhiteSpace($e)) { continue }
+            [void]$script:MiraInputHistory.Add($e)
+            $loaded++
+        }
+        while ($script:MiraInputHistory.Count -gt [Math]::Max(1, $script:MiraHistoryMax)) { $script:MiraInputHistory.RemoveAt(0) }
+    } catch { }
+    return $loaded
+}
+
+$script:HistoryAppendCount = 0
+[void](Import-GemmaHistory)
 # ==============================================================================
 # TAB COMPLETION
 # ==============================================================================

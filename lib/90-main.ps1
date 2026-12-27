@@ -57,6 +57,22 @@ while ($true) {
     $lineBuffer = [System.Collections.Generic.List[string]]::new()
     $lineBuffer.Add($firstLine)
 
+    # EDIT-J2: while a ``` fence is open, keep reading so a pasted block arrives as
+    # one prompt instead of being split into a request per line. Interactive only.
+    if (-not $script:OneShot) {
+        $fenceGuard = 0
+        $fenceOpen = (([regex]::Matches([string]$firstLine, '```')).Count % 2) -eq 1
+        while ($fenceOpen -and $fenceGuard -lt 400) {
+            $fenceGuard++
+            Write-Host ('  ... ' + $fenceGuard + ' ') -NoNewline -ForegroundColor DarkGray
+            $fenceLine = [Console]::ReadLine()
+            if ($null -eq $fenceLine) { break }
+            $lineBuffer.Add($fenceLine)
+            $fenceOpen = (([regex]::Matches([string]::Join([Environment]::NewLine, $lineBuffer.ToArray()), '```')).Count % 2) -eq 1
+        }
+        if (-not $fenceOpen) { Write-Host '' }
+    }
+
     $rawInput = [string]::Join("`n", $lineBuffer)
     $trimmedInput = $rawInput.Trim()
     if (-not $trimmedInput.StartsWith('.')) { $script:LastUserInput = $rawInput }
@@ -69,7 +85,7 @@ while ($true) {
                $script:MiraInputHistory.Count -gt 0) {
             $script:MiraInputHistory.RemoveAt(0)
         }
-        [void]$script:MiraInputHistory.Add($rawInput)
+        Add-GemmaHistoryEntry -Text $rawInput
     }
     $script:MiraHistoryIndex = -1
     $script:MiraHistoryDraft = ''
@@ -211,6 +227,27 @@ while ($true) {
         } catch {
             Write-Host ("  could not list models: {0}" -f $_.Exception.Message) -ForegroundColor Yellow
         }
+        continue
+    }
+
+    if ($trimmedInput -eq ".history" -or $trimmedInput.StartsWith(".history ")) {
+        $histCount = 20
+        $histArg = $trimmedInput.Substring(8).Trim()
+        if ($histArg) { try { $histCount = [Math]::Max(1, [int]$histArg) } catch { } }
+        if ($script:MiraInputHistory.Count -eq 0) {
+            Write-Host "`n[No prompt history yet]" -ForegroundColor Yellow
+            continue
+        }
+        $histShow = [Math]::Min($histCount, $script:MiraInputHistory.Count)
+        $histFirst = $script:MiraInputHistory.Count - $histShow
+        Write-Host ("`n[Prompt history - last {0} of {1}]" -f $histShow, $script:MiraInputHistory.Count) -ForegroundColor DarkCyan
+        for ($hi = $histFirst; $hi -lt $script:MiraInputHistory.Count; $hi++) {
+            $entryText = [string]$script:MiraInputHistory[$hi]
+            if ($entryText.Length -gt 160) { $entryText = $entryText.Substring(0, 160) + '...' }
+            Write-Host ("  {0,4}  {1}" -f ($hi + 1), $entryText) -ForegroundColor Gray
+        }
+        $histFile = Get-GemmaHistoryPath
+        if (-not [string]::IsNullOrWhiteSpace([string]$histFile)) { Write-Host ("  file: " + $histFile) -ForegroundColor DarkGray }
         continue
     }
 
