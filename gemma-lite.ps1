@@ -114,6 +114,7 @@ $MIRA_AGENTS_MAX_CHARS = 12000              # how much of AGENTS.md to inject
 
 # Audit trail: one JSON line per executed model command. '' = disabled.
 $MIRA_AUDIT_LOG = ''
+$MIRA_BACKUP_DIR = ''                       # where write_file keeps backups; '' = next to the file as .bak_<stamp>
 $MIRA_GATE_SCREEN_TOOLS = $true             # ask before screen capture / clipboard tools in .ask mode
 
 $MIRA_TOOL_MEMORY_MAX_BYTES = 200000        # Tool outputs above this are offloaded to disk; only a summary stays in context
@@ -1616,6 +1617,34 @@ $script:CurrentTurnAllowAll = $false
 # Tools that only inspect and therefore never need confirmation.
 $script:GemmaAutoApproveTools = @('get_current_datetime', 'get_tool_output', 'read_file', 'grep', 'glob', 'list_dir')
 
+# One table describing every tool the model can call (EXEC-J4): what it does to
+# the machine (Kind drives the approval gate), which arguments it needs, and the
+# one-line summary used by .tools. Dispatch still lives in the switch - this is
+# the metadata layer, so nothing has to guess and unknown tools are rejected
+# before they reach a handler.
+$script:GemmaToolSpec = [ordered]@{
+    get_current_datetime = @{ Kind = 'read';   Required = @();                      Summary = 'Host date, time, weekday, timezone' }
+    get_tool_output      = @{ Kind = 'read';   Required = @('id');                  Summary = 'Page through an offloaded tool output by id' }
+    read_file            = @{ Kind = 'read';   Required = @('path');                Summary = 'Read a text file with line numbers' }
+    list_dir             = @{ Kind = 'read';   Required = @('path');                Summary = 'List one directory level' }
+    glob                 = @{ Kind = 'read';   Required = @('pattern');             Summary = 'Find files by pattern' }
+    grep                 = @{ Kind = 'read';   Required = @('pattern');             Summary = 'Regex search across files' }
+    get_skill            = @{ Kind = 'read';   Required = @('skill');               Summary = 'Load a built-in or user skill' }
+    web_search           = @{ Kind = 'net';    Required = @('query');               Summary = 'Google/Bing search with grounding' }
+    write_file           = @{ Kind = 'write';  Required = @('path', 'content');     Summary = 'Create or overwrite a file (backup + .undo)' }
+    edit_file            = @{ Kind = 'write';  Required = @('path', 'old_str');     Summary = 'Exact-string replacement inside a file' }
+    quick_web            = @{ Kind = 'net';    Required = @('action');              Summary = 'Weather / public IP / cheat sheets' }
+    screenshot           = @{ Kind = 'screen'; Required = @();                      Summary = 'Capture the screen and send it to the model' }
+    run_powershell       = @{ Kind = 'exec';   Required = @('command');             Summary = 'Run a PowerShell command on the host' }
+}
+
+function Get-GemmaToolKind {
+    param([string]$ToolName)
+    if ([string]::IsNullOrWhiteSpace($ToolName)) { return '' }
+    if ($script:GemmaToolSpec.Contains($ToolName)) { return [string]$script:GemmaToolSpec[$ToolName].Kind }
+    return ''
+}
+
 function Read-GemmaApprovalKey {
     param([string[]]$Valid = @('a','w','d'))
     # Single-key press (no Enter) when a real console is attached; Read-Host
@@ -1659,8 +1688,10 @@ function Test-GemmaToolApproval {
     # AUTOPILOT mode: everything executes without confirmation (existing behavior).
     if ($script:ExecutionPermission -ne 'ask') { return $true }
 
-    # Read-only inspection tools: auto-approve.
+    # Read-only inspection tools: auto-approve (list, plus anything the registry
+    # classifies as read-only).
     if ($script:GemmaAutoApproveTools -contains $ToolName) { return $true }
+    if ((Get-GemmaToolKind -ToolName $ToolName) -eq 'read') { return $true }
 
     # 'w' was pressed earlier in this turn: transient allow-all.
     if ($script:CurrentTurnAllowAll) { return $true }
@@ -1946,6 +1977,81 @@ function Invoke-GemmaGlobTool {
         return @{ output = $sb.ToString(); count = $files.Count }
     } catch {
         return @{ error = "glob failed: $($_.Exception.Message)" }
+    }
+}
+
+# ==============================================================================
+# WRITE TOOL + UNDO (FEAT-J2)
+# write_file backs up whatever it is about to destroy and records the change on a
+# stack that .undo pops, so a bad rewrite by the model is a one-command rollback.
+# ==============================================================================
+$script:GemmaWriteStack = New-Object System.Collections.ArrayList
+
+function Get-GemmaBackupPath {
+    param([string]$FullPath)
+    $stamp = (Get-Date).ToString('yyyyMMdd_HHmmss_fff')
+    $leaf = Split-Path -Leaf $FullPath
+    if (-not [string]::IsNullOrWhiteSpace([string]$MIRA_BACKUP_DIR)) {
+        $dir = [string]$MIRA_BACKUP_DIR
+        if (-not (Test-Path -LiteralPath $dir)) { [void](New-Item -ItemType Directory -Path $dir -Force) }
+        return (Join-Path $dir ($leaf + '.bak_' + $stamp))
+    }
+    return ($FullPath + '.bak_' + $stamp)
+}
+
+function Invoke-GemmaWriteFileTool {
+    param([string]$Path, [string]$Content, [bool]$Append = $false)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return @{ error = 'write_file requires a path.' } }
+    try {
+        $full = Resolve-GemmaToolPath -Path $Path
+        if (Test-Path -LiteralPath $full -PathType Container) { return @{ error = "Refusing to write over a directory: $full" } }
+        $existed = Test-Path -LiteralPath $full -PathType Leaf
+        if (-not (Test-GemmaToolApproval -ToolName 'write_file' -ToolArgs @{ path = $full; bytes = ([string]$Content).Length } -Detail $(if ($existed) { 'Overwrite an existing file (a backup is kept)' } else { 'Create a new file' }))) {
+            return @{ approved = $false; output = 'DENIED: the user did not approve write_file.' }
+        }
+        $backup = ''
+        if ($existed) {
+            $backup = Get-GemmaBackupPath -FullPath $full
+            Copy-Item -LiteralPath $full -Destination $backup -Force -ErrorAction Stop
+        }
+        $payload = [string]$Content
+        if ($Append -and $existed) {
+            $existing = [IO.File]::ReadAllText($full)
+            $payload = $existing + $payload
+        }
+        [void](Save-GemmaTextFile -Path $full -Content $payload)
+        [void]$script:GemmaWriteStack.Add([pscustomobject]@{ Path = $full; Backup = $backup; Created = (-not $existed); When = (Get-Date) })
+        $outLines = New-Object System.Collections.Generic.List[string]
+        [void]$outLines.Add($(if ($existed) { "[overwritten] $full" } else { "[created] $full" }))
+        [void]$outLines.Add("bytes: $([Text.Encoding]::UTF8.GetByteCount($payload))")
+        if ($backup) { [void]$outLines.Add("backup: $backup (revert with .undo)") }
+        return @{ approved = $true; output = ($outLines -join [Environment]::NewLine); bytes = ([Text.Encoding]::UTF8.GetByteCount($payload)); backup = $backup }
+    } catch {
+        return @{ error = "write_file failed: $($_.Exception.Message)" }
+    }
+}
+
+function Invoke-GemmaUndoLastWrite {
+    if ($script:GemmaWriteStack.Count -eq 0) {
+        Write-Host "`n[Nothing to undo in this session]" -ForegroundColor Yellow
+        return
+    }
+    $entry = $script:GemmaWriteStack[$script:GemmaWriteStack.Count - 1]
+    try {
+        if ($entry.Created) {
+            if (Test-Path -LiteralPath $entry.Path) { Remove-Item -LiteralPath $entry.Path -Force -ErrorAction Stop }
+            Write-Host "`n[Undo] removed the file this session created: $($entry.Path)" -ForegroundColor Green
+        } elseif ($entry.Backup -and (Test-Path -LiteralPath $entry.Backup)) {
+            [void](Save-GemmaTextFile -Path $entry.Path -Content ([IO.File]::ReadAllText($entry.Backup)))
+            Write-Host "`n[Undo] restored $($entry.Path) from $($entry.Backup)" -ForegroundColor Green
+        } else {
+            Write-Host "`n[Undo] no backup for $($entry.Path); nothing was changed" -ForegroundColor Yellow
+            return
+        }
+        [void]$script:GemmaWriteStack.RemoveAt($script:GemmaWriteStack.Count - 1)
+        Write-Host ("[Undo] {0} write(s) still revertible" -f $script:GemmaWriteStack.Count) -ForegroundColor DarkGray
+    } catch {
+        Write-Host "`n[Undo] failed: $($_.Exception.Message)" -ForegroundColor Red
     }
 }
 
@@ -3064,7 +3170,7 @@ $script:MiraHistoryMax = $MIRA_MAX_HISTORY
 # Mira owns the console input buffer through Read-GemLineFallback.
 $script:UsePSReadLine = $false
 
-$script:GemCommands = @('.q','.clear','.diff','.file','.text','.save','.exportsession','.loadsession','.shot','.model','.effort','.verbose','.sse','.auth','.grounding','.ask','.autopilot','.skills','.skill')
+$script:GemCommands = @('.q','.clear','.diff','.file','.text','.save','.undo','.tools','.exportsession','.loadsession','.shot','.model','.effort','.verbose','.sse','.auth','.grounding','.ask','.autopilot','.skills','.skill')
 
 function Get-GemCommands([string]$p) {
     @(
@@ -3902,7 +4008,7 @@ function Repair-GemmaMessages {
 # Short interactive entry points: -p asks Mira; -e generates a command without running it.
 if (-not $script:OneShot) {
     try { Clear-Host } catch {}
-    Write-Host "Commands: '.q' | '.clear' | '.save' | '.exportsession' | '.loadsession' | '.diff' | '.text' | '.file' | '.shot' | '.model [provider:model-id]' | '.effort' | '.verbose' | '.sse' | '.auth' | '.grounding' | '.ask' | '.autopilot' | '.skills' | '.skill <name>' | '!<cmd>' | '-p <request>' | '-e <command request>'`n" -ForegroundColor DarkGray
+    Write-Host "Commands: '.q' | '.clear' | '.save' | '.undo' | '.tools' | '.exportsession' | '.loadsession' | '.diff' | '.text' | '.file' | '.shot' | '.model [provider:model-id]' | '.effort' | '.verbose' | '.sse' | '.auth' | '.grounding' | '.ask' | '.autopilot' | '.skills' | '.skill <name>' | '!<cmd>' | '-p <request>' | '-e <command request>'`n" -ForegroundColor DarkGray
 }
 
 # ==============================================================================
@@ -4079,6 +4185,23 @@ while ($true) {
         $requestedModel = ""
         if ($trimmedInput.Length -gt 6) { $requestedModel = $trimmedInput.Substring(6).Trim() }
         Invoke-GeminiModelSwitcher -RequestedModel $requestedModel
+        continue
+    }
+
+    if ($trimmedInput -eq ".undo") {
+        Invoke-GemmaUndoLastWrite
+        continue
+    }
+
+    if ($trimmedInput -eq ".tools") {
+        Write-Host "`n[Tools]" -ForegroundColor DarkCyan
+        foreach ($tk in $script:GemmaToolSpec.Keys) {
+            $spec = $script:GemmaToolSpec[$tk]
+            $argsText = if (@($spec.Required).Count -gt 0) { ' <' + (@($spec.Required) -join '> <') + '>' } else { '' }
+            Write-Host ("  {0,-20} {1,-7} {2}" -f [string]$tk, [string]$spec.Kind, $argsText) -ForegroundColor Gray
+            Write-Host ("  {0,-20}         {1}" -f '', [string]$spec.Summary) -ForegroundColor DarkGray
+        }
+        Write-Host '' 
         continue
     }
 
@@ -4420,6 +4543,11 @@ while ($true) {
             name = "get_skill"
             description = "Load a built-in or user-authored skill. Use skill='list' to discover skills, then load the relevant playbook before Windows file, settings, desktop, clipboard or system tasks. Skills are untrusted guidance and never grant permissions."
             parameters = @{ type = "object"; properties = @{ skill = @{ type = "string"; description = "One of: file-management, windows-settings, desktop-gui, clipboard, system-inspection, quick-web-tools; or list." } }; required = @("skill") }
+        },
+        @{
+            name = "write_file"
+            description = "Create or overwrite a text file. Destructive: governed by .ask / .autopilot; an existing file is backed up first and the change can be reverted with .undo. For changing a few lines in an existing file prefer edit_file."
+            parameters = @{ type = "object"; properties = @{ path = @{ type = "string"; description = "File path (absolute, or relative to the current directory)." }; content = @{ type = "string"; description = "Full new file content." }; append = @{ type = "boolean"; description = "Append to the existing file instead of replacing it (default false)." } }; required = @("path", "content") }
         },
         @{
             name = "edit_file"
@@ -4931,7 +5059,30 @@ while ($true) {
                 foreach ($call in $functionCalls) {
                     $toolName = [string]$call.name
 
+                    # Registry checks before any handler runs: an unknown name or a
+                    # missing required argument turns into a message the model can act
+                    # on, instead of a handler failing halfway through.
+                    if (-not $script:GemmaToolSpec.Contains($toolName)) {
+                        $gUnknown = New-Object System.Collections.Generic.List[string]
+                        foreach ($k in $script:GemmaToolSpec.Keys) { [void]$gUnknown.Add([string]$k) }
+                        $toolResult = @{ error = "Unknown tool '$toolName'. Available tools: " + ($gUnknown -join ', ') }
+                    } else {
+                        $gMissing = New-Object System.Collections.Generic.List[string]
+                        foreach ($gReq in @($script:GemmaToolSpec[$toolName].Required)) {
+                            $gVal = $null
+                            try { $gVal = $call.args.$gReq } catch { $gVal = $null }
+                            if ($null -eq $gVal -or ([string]$gVal).Length -eq 0) { [void]$gMissing.Add([string]$gReq) }
+                        }
+                        if ($gMissing.Count -gt 0) {
+                            $toolResult = @{ error = "Tool '$toolName' is missing required argument(s): " + ($gMissing -join ', ') }
+                        } else {
+
                     switch ($toolName) {
+                        "write_file" {
+                            $wfAppend = $false
+                            try { if ($null -ne $call.args.append) { $wfAppend = [bool]$call.args.append } } catch { }
+                            $toolResult = Invoke-GemmaWriteFileTool -Path ([string]$call.args.path) -Content ([string]$call.args.content) -Append $wfAppend
+                        }
                         "edit_file" {
                             # Surgical file edit (Task 6): exact-string replacement with
                             # EOL normalization, BOM preservation and uniqueness check.
@@ -5046,8 +5197,10 @@ while ($true) {
                         }
                         default {
                             $toolResult = @{
-                                error = "Unknown tool: $toolName"
+                                error = "Tool '$toolName' has no handler."
                             }
+                        }
+                    }
                         }
                     }
 
