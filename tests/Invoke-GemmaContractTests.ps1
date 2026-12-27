@@ -254,6 +254,21 @@ foreach ($c in $budgetChecks) {
 }
 Check -Name "stream timeout is named in its error" -Ok ($text -match 'Stream timeout:') -Detail "the user cannot tell which budget fired"
 
+# ---------------------------------------------------------------- 0b. docs and tests are never collateral
+# Standing instruction: the tests and the markdown are part of the project, not
+# scaffolding to be tidied away. A refactor that deletes them should fail here rather
+# than look like a clean diff.
+$requiredPaths = @(
+    'README.md',
+    (Join-Path 'docs' 'review' '00-INDEX.md'),
+    (Join-Path 'tests' 'Invoke-GemmaContractTests.ps1')
+)
+$missingPaths = @($requiredPaths | Where-Object { -not (Test-Path -LiteralPath (Join-Path $rootDir $_)) })
+Check -Name "README, the review index and the contract tests are present" -Ok ($missingPaths.Count -eq 0) -Detail ("missing: " + ($missingPaths -join ', '))
+$docFiles = @()
+try { $docFiles = @(Get-ChildItem -LiteralPath (Join-Path $rootDir 'docs') -Filter '*.md' -File -Recurse -ErrorAction SilentlyContinue) } catch { }
+Check -Name "the review documents are still there" -Ok ($docFiles.Count -ge 10) -Detail ("found " + $docFiles.Count + " markdown files under docs\")
+
 # ---------------------------------------------------------------- 7a. completion list and help agree
 # $script:GemCommands drives tab completion, $script:GemCommandHelp drives .help. If they
 # drift, completion offers a command the help does not explain, or the reverse. Both are
