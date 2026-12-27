@@ -112,6 +112,10 @@ $MIRA_FILE_TOOL_MAX_CHARS = 24000           # character budget shared by the thr
 $MIRA_USE_AGENTS_FILE = $true
 $MIRA_AGENTS_MAX_CHARS = 12000              # how much of AGENTS.md to inject
 
+# Audit trail: one JSON line per executed model command. '' = disabled.
+$MIRA_AUDIT_LOG = ''
+$MIRA_GATE_SCREEN_TOOLS = $true             # ask before screen capture / clipboard tools in .ask mode
+
 $MIRA_TOOL_MEMORY_MAX_BYTES = 200000        # Tool outputs above this are offloaded to disk; only a summary stays in context
 $MIRA_TOOL_MEMORY_DIR = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'MiraToolMemory'
 
@@ -1925,6 +1929,7 @@ function Invoke-GemmaToolProcess {
         [int]$TimeoutSeconds = 0
     )
     $tmpFile = Join-Path ([IO.Path]::GetTempPath()) ('gemma_cmd_' + [guid]::NewGuid().ToString('N') + '.ps1')
+    $cwdFile = Join-Path ([IO.Path]::GetTempPath()) ('gemma_cwd_' + [guid]::NewGuid().ToString('N') + '.txt')
     $proc = $null
     try {
         $lines = New-Object System.Collections.Generic.List[string]
@@ -1939,6 +1944,9 @@ function Invoke-GemmaToolProcess {
         [void]$lines.Add($Command)
         [void]$lines.Add('')
         [void]$lines.Add('# --- gemma-lite wrapper: keep the native exit code visible to the parent ---')
+        # Report the working directory the command ended in, so 'cd X' inside a
+        # tool call still moves the session (EXEC-J2).
+        [void]$lines.Add('try { [IO.File]::WriteAllText(' + "'" + $cwdFile + "'" + ', (Get-Location).ProviderPath, (New-Object System.Text.UTF8Encoding($false))) } catch { }')
         [void]$lines.Add('if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }')
         # BOM on purpose: PowerShell 5.1 reads a BOM-less file as ANSI.
         [IO.File]::WriteAllText($tmpFile, ($lines -join [Environment]::NewLine), [Text.UTF8Encoding]::new($true))
@@ -1994,12 +2002,17 @@ function Invoke-GemmaToolProcess {
             if ($combined -and -not $combined.EndsWith([Environment]::NewLine)) { $combined += [Environment]::NewLine }
             $combined += $stderr
         }
-        return @{ output = $combined; exit_code = $exitCode; timed_out = $timedOut; cancelled = $cancelled }
+        $finalCwd = ''
+        try {
+            if (Test-Path -LiteralPath $cwdFile) { $finalCwd = ([IO.File]::ReadAllText($cwdFile)).Trim() }
+        } catch { }
+        return @{ output = $combined; exit_code = $exitCode; timed_out = $timedOut; cancelled = $cancelled; final_cwd = $finalCwd }
     } catch {
-        return @{ output = ''; error = $_.Exception.Message; exit_code = $null; timed_out = $false; cancelled = $false }
+        return @{ output = ''; error = $_.Exception.Message; exit_code = $null; timed_out = $false; cancelled = $false; final_cwd = '' }
     } finally {
         if ($null -ne $proc) { try { $proc.Dispose() } catch { } }
         try { if (Test-Path -LiteralPath $tmpFile) { Remove-Item -LiteralPath $tmpFile -Force } } catch { }
+        try { if (Test-Path -LiteralPath $cwdFile) { Remove-Item -LiteralPath $cwdFile -Force } } catch { }
     }
 }
 
@@ -2009,11 +2022,21 @@ function Invoke-GemmaPowerShellTool {
     Write-Host "`n[PowerShell requested by model]:" -ForegroundColor DarkYellow
     # .verbose off: fold tool output - print only the first command line,
     # the rest stays silent (nothing reaches the terminal).
+    $commandLineCount = @($Command -split "\r?\n").Count
     if ([bool]$script:VerboseOutput) { Write-Host $Command -ForegroundColor Gray }
-    else { $firstLine = ($Command -split "\r?\n")[0]; Write-Host $firstLine -ForegroundColor Gray }
+    elseif ($commandLineCount -gt 1) { Write-Host ((($Command -split "\r?\n")[0]) + "   [+$($commandLineCount - 1) more line(s), shown in full below]") -ForegroundColor Gray }
+    else { Write-Host $Command -ForegroundColor Gray }
     # Advanced A/W/D confirmation gate (Task 11): allow once / allow all for this
     # response / deny. Autopilot mode and read-only tools pass through automatically.
-    if (-not (Test-GemmaToolApproval -ToolName 'run_powershell' -ToolArgs @{ command = $Command } -Detail 'PowerShell command execution on the local host')) {
+    # EXEC-J6: the decision has to be made on the whole command, not on its first
+    # line - a harmless prefix with a destructive tail must be visible.
+    $approvalDetail = 'PowerShell command execution on the local host'
+    if ($commandLineCount -gt 1) {
+        $shownCommand = $Command
+        if ($shownCommand.Length -gt 2000) { $shownCommand = $shownCommand.Substring(0, 2000) + "`n... [truncated for display]" }
+        $approvalDetail += [Environment]::NewLine + '  ' + (($shownCommand -split "\r?\n") -join ([Environment]::NewLine + '  '))
+    }
+    if (-not (Test-GemmaToolApproval -ToolName 'run_powershell' -ToolArgs @{ command = $Command } -Detail $approvalDetail)) {
         return @{ approved=$false; output='DENIED: the user did not approve this command (run_powershell).' }
     }
     $previousProgressPreference = $ProgressPreference
@@ -2057,6 +2080,14 @@ function Invoke-GemmaPowerShellTool {
             }
             if ($commandCancelled) {
                 $output = $output + [Environment]::NewLine + '[run_powershell: cancelled by Ctrl+C, the command was killed. Do not retry it unless the user asks.]'
+            }
+            # cd inside the child still moves the session, so a follow-up call starts
+            # where the previous one ended.
+            $finalCwd = [string]$procResult.final_cwd
+            if (-not [string]::IsNullOrWhiteSpace($finalCwd) -and $finalCwd -ne (Get-Location).ProviderPath) {
+                try {
+                    if (Test-Path -LiteralPath $finalCwd -PathType Container) { Set-Location -LiteralPath $finalCwd }
+                } catch { }
             }
             # The child cannot change the CLI's own location, so report the one it used.
             $commandWatch.Stop()
@@ -2107,6 +2138,23 @@ function Invoke-GemmaPowerShellTool {
                     [Environment]::NewLine + "[... $dropped characters omitted; raise `$MIRA_MAX_POWERSHELL_OUTPUT_CHARS to keep more ...]" + [Environment]::NewLine +
                     $output.Substring($output.Length - $tailLen)
             }
+        }
+        if (-not [string]::IsNullOrWhiteSpace([string]$MIRA_AUDIT_LOG)) {
+            try {
+                $auditEntry = @{
+                    ts         = (Get-Date).ToString('o')
+                    tool       = 'run_powershell'
+                    command    = $Command
+                    isolation  = $(if ($useChildProcess) { 'process' } else { 'inproc' })
+                    exit_code  = $commandExitCode
+                    timed_out  = $commandTimedOut
+                    cancelled  = $commandCancelled
+                    seconds    = [Math]::Round($commandWatch.Elapsed.TotalSeconds, 2)
+                } | ConvertTo-Json -Compress -Depth 5
+                $auditDir = Split-Path -Parent ([string]$MIRA_AUDIT_LOG)
+                if (-not [string]::IsNullOrWhiteSpace($auditDir) -and -not (Test-Path -LiteralPath $auditDir)) { [void](New-Item -ItemType Directory -Path $auditDir -Force) }
+                Add-Content -LiteralPath ([string]$MIRA_AUDIT_LOG) -Value $auditEntry -Encoding UTF8
+            } catch { }
         }
         return @{ approved=$true; output=$output; exit_code=$commandExitCode; current_location=(Get-Location).Path }
     } catch { return @{ approved=$true; error=$_.Exception.Message } }
@@ -4025,7 +4073,9 @@ while ($true) {
         $fileName = if ($sessionName.EndsWith(".json")) { $sessionName } else { "$sessionName.json" }
 
         $sessionData = @{
-            SessionName = "Mira" # <-- Change this to match your session name
+            Version     = 2
+            ExportedAt  = (Get-Date).ToString('o')
+            SessionName = "Mira"
             Contents    = $Contents
         }
         [void](Save-GemmaTextFile -Path $fileName -Content ($sessionData | ConvertTo-Json -Depth 10))
@@ -4941,12 +4991,16 @@ while ($true) {
                             $toolResult = Get-GemmaSkill -Name ([string]$call.args.skill)
                         }
                         "screenshot" {
+                            if ([bool]$MIRA_GATE_SCREEN_TOOLS -and -not (Test-GemmaToolApproval -ToolName 'screenshot' -ToolArgs $call.args -Detail 'Capture the screen (the image is sent to the model)')) {
+                                $toolResult = @{ error = 'DENIED: the user did not approve screen capture.' }
+                            } else {
                             $sw2 = 0; $sh2 = 0; $sx2 = 0; $sy2 = 0
                             if ($null -ne $call.args.width) { try { $sw2 = [int]$call.args.width } catch {} }
                             if ($null -ne $call.args.height) { try { $sh2 = [int]$call.args.height } catch {} }
                             if ($null -ne $call.args.x) { try { $sx2 = [int]$call.args.x } catch {} }
                             if ($null -ne $call.args.y) { try { $sy2 = [int]$call.args.y } catch {} }
                             $toolResult = Invoke-GemmaScreenshotTool -Width $sw2 -Height $sh2 -X $sx2 -Y $sy2
+                            }
                         }
                         default {
                             $toolResult = @{
