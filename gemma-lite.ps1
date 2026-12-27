@@ -417,6 +417,10 @@ function ConvertTo-GemmaNvidiaPayload {
         $images = New-Object System.Collections.Generic.List[object]
         foreach ($part in @($turn.parts)) {
             if ($null -eq $part) { continue }
+            # Thinking text is provider-private: replaying it as ordinary assistant
+            # content teaches the model that its reasoning belongs in the answer and
+            # inflates every subsequent prompt.
+            if ($null -ne $part.thought -and [bool]$part.thought) { continue }
             if ($null -ne $part.text) { [void]$texts.Add([string]$part.text); continue }
             if ($null -ne $part.inline_data) {
                 $mime = [string]$part.inline_data.mime_type; if (-not $mime) { $mime = 'image/png' }
@@ -511,6 +515,26 @@ function Test-GemmaSseFallbackEligible {
         $excCursor = $excCursor.InnerException
     }
     return $true
+}
+
+# ==============================================================================
+# FAILURE HINTS (NET-J3)
+# Maps the failures that actually happen in the field to one actionable line.
+# Returns '' when nothing useful can be said - never guesses a cause.
+# ==============================================================================
+function Get-GemmaFailureHint {
+    param([string]$Message)
+    if ([string]::IsNullOrWhiteSpace($Message)) { return '' }
+    $m = $Message
+    if ($m -match 'Stream timeout:') { return "Raise `$MIRA_HTTP_RESPONSE_TIMEOUT_SEC / `$MIRA_HTTP_IDLE_TIMEOUT_SEC, or set them to 0 for no limit." }
+    if ($m -match 'API key not valid|API_KEY_INVALID|invalid api key|credential') { return "Check `$env:GEMINI_API (or run .auth login for Antigravity) and retry." }
+    if ($m -match '\b(401|403)\b|PERMISSION_DENIED|UNAUTHENTICATED') { return "Authorisation was refused. Re-run .auth login, or verify the key has access to this model." }
+    if ($m -match '\b404\b|NOT_FOUND|is not found for API version') { return "The model id does not exist for this provider. Pick another one with .model." }
+    if ($m -match '\b429\b|RESOURCE_EXHAUSTED|quota') { return "Rate limit or quota hit. Wait, lower .effort, or switch model with .model." }
+    if ($m -match '\b5[0-9][0-9]\b|INTERNAL|UNAVAILABLE|overloaded') { return "Provider-side failure. Retry once; if it repeats, switch provider or model." }
+    if ($m -match 'name or service not known|NAME_NOT_RESOLVED|could not resolve|No such host|proxy') { return "DNS/connectivity problem. Check the network or proxy settings, then retry." }
+    if ($m -match 'stream = false|does not support streaming') { return "This model or endpoint rejects streaming. Turn it off with .sse off." }
+    return ''
 }
 
 # ==============================================================================
@@ -1972,8 +1996,14 @@ function Invoke-GemmaPowerShellTool {
     # Reset it for the run and restore it in finally, even when the command throws.
     $previousExitCode = $global:LASTEXITCODE
     $global:LASTEXITCODE = $null
+    $useChildProcess = (-not [string]::IsNullOrWhiteSpace([string]$MIRA_TOOL_ISOLATION)) -and
+        ([string]$MIRA_TOOL_ISOLATION).Trim().ToLowerInvariant() -ne 'inproc' -and
+        [bool](Get-Command Invoke-GemmaToolProcess -ErrorAction SilentlyContinue)
     try {
-        $script:InApprovedPowerShellTool = $true
+        # Only the in-process path can reach the direct actions, and only it needs
+        # this flag. Setting it for a child run would leave a standing approval in
+        # the parent session after the command has already exited (SEC-J1).
+        if (-not $useChildProcess) { $script:InApprovedPowerShellTool = $true }
         $ProgressPreference = 'SilentlyContinue'
         $InformationPreference = 'SilentlyContinue'
         $commandWatch = [Diagnostics.Stopwatch]::StartNew()
@@ -1981,9 +2011,6 @@ function Invoke-GemmaPowerShellTool {
         $commandTimedOut = $false
         $commandCancelled = $false
         $output = ''
-        $useChildProcess = (-not [string]::IsNullOrWhiteSpace([string]$MIRA_TOOL_ISOLATION)) -and
-            ([string]$MIRA_TOOL_ISOLATION).Trim().ToLowerInvariant() -ne 'inproc' -and
-            [bool](Get-Command Invoke-GemmaToolProcess -ErrorAction SilentlyContinue)
         if ($useChildProcess) {
             $procResult = Invoke-GemmaToolProcess -Command $Command -TimeoutSeconds ([int]$MIRA_TOOL_TIMEOUT_SEC)
             $output = [string]$procResult.output
@@ -3555,6 +3582,26 @@ if ($script:UsePSReadLine) {
 # ==============================================================================
 # HELPER: EXTRACT AND SAVE CODE BLOCKS (.save)
 # ==============================================================================
+# Atomic text writer (SESS-J1): write to a sibling temp file and move it into
+# place, so an interrupted write never leaves a half-written session or artifact.
+function Save-GemmaTextFile {
+    param([string]$Path, [string]$Content)
+    $full = Resolve-GemmaToolPath -Path $Path
+    $dir = Split-Path -Parent $full
+    if (-not [string]::IsNullOrWhiteSpace($dir) -and -not (Test-Path -LiteralPath $dir)) {
+        [void](New-Item -ItemType Directory -Path $dir -Force)
+    }
+    $tmp = $full + '.tmp_' + [guid]::NewGuid().ToString('N')
+    try {
+        [IO.File]::WriteAllText($tmp, [string]$Content, (New-Object System.Text.UTF8Encoding($false)))
+        if (Test-Path -LiteralPath $full) { Remove-Item -LiteralPath $full -Force -ErrorAction SilentlyContinue }
+        Move-Item -LiteralPath $tmp -Destination $full -Force -ErrorAction Stop
+        return $full
+    } finally {
+        if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+    }
+}
+
 function Save-GeminiCodeBlocks {
     param([string]$Text)
 
@@ -3582,8 +3629,10 @@ function Save-GeminiCodeBlocks {
             default { if ($lang) { $ext = $lang } }
         }
 
-        $fileName = "gemcode_$index.$ext"
-        Set-Content -Path $fileName -Value $code -Encoding UTF8
+        # Timestamped names: the old scheme overwrote gemcode_1.ps1 on every .save
+        # and silently destroyed the previous extraction.
+        $fileName = "gemcode_$((Get-Date).ToString('yyMMdd_HHmmss'))_$index.$ext"
+        [void](Save-GemmaTextFile -Path $fileName -Content $code)
         Write-Host "`n[Saved code block $index to: $fileName ($($code.Length) bytes)]" -ForegroundColor Green
         $index++
     }
@@ -3947,7 +3996,7 @@ while ($true) {
             SessionName = "Mira" # <-- Change this to match your session name
             Contents    = $Contents
         }
-        $sessionData | ConvertTo-Json -Depth 10 | Set-Content -Path $fileName -Encoding UTF8
+        [void](Save-GemmaTextFile -Path $fileName -Content ($sessionData | ConvertTo-Json -Depth 10))
         Write-Host "`n[Session saved to $fileName]" -ForegroundColor Green
         continue
     }
@@ -4458,6 +4507,8 @@ while ($true) {
                 }
                 $streamFallback = $true
                 Write-Host "[SSE] Streaming failed: $($_.Exception.Message)" -ForegroundColor Yellow
+                $streamHint = Get-GemmaFailureHint -Message ([string]$_.Exception.Message)
+                if ($streamHint) { Write-Host "[SSE] $streamHint" -ForegroundColor DarkYellow }
                 if (Test-GemmaSseFallbackEligible -ErrorRecord $_) {
                     Write-Host "[SSE] Falling back to blocking (stream = false) request..." -ForegroundColor Yellow
                     try {
@@ -5042,6 +5093,8 @@ while ($true) {
         Rollback-MiraTurn -History $Contents -StartCount $turnStartCount
         $errMsg = $_.Exception.Message
         Write-Host "`n[API Failure]: $errMsg" -ForegroundColor Red
+        $failureHint = Get-GemmaFailureHint -Message ([string]$errMsg)
+        if ($failureHint) { Write-Host "[Hint] $failureHint" -ForegroundColor Yellow }
         if ($script:OneShot) { $script:OneShotCompleted = $true }
         # Exit only this turn; the interactive CLI remains alive.
     }
