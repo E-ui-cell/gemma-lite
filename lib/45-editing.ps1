@@ -196,8 +196,16 @@ function Assert-GemmaHistory {
     }
 
     if ([string]$turns[0].role -ne 'user') { [void]$problems.Add('the transcript does not start with a user turn') }
+    # A user turn made of functionResponse parts is a legitimate pending request
+    # (the tool loop appends results and then asks again), so it is not a violation.
     $lastRole = [string]$turns[$turns.Count - 1].role
-    if ($lastRole -ne 'model') { [void]$problems.Add("the transcript ends with a '$lastRole' turn, not a model turn") }
+    if ($lastRole -ne 'model') {
+        $lastHasResponses = $false
+        foreach ($lp in @($turns[$turns.Count - 1].parts)) {
+            if ($null -ne $lp -and $null -ne $lp.functionResponse) { $lastHasResponses = $true; break }
+        }
+        if (-not $lastHasResponses) { [void]$problems.Add("the transcript ends with a '$lastRole' turn and no pending tool results") }
+    }
     return $problems.ToArray()
 }
 

@@ -6,6 +6,8 @@ param(
     # and a real exit code (FEAT-J3).
     [switch]$Json,
     [switch]$Resume,
+    # Load every module, then run the built-in behavioural self test and exit.
+    [switch]$SelfTest,
     [Parameter(ValueFromRemainingArguments = $true)][string[]]$RemainingArgs
 )
 
@@ -15,6 +17,7 @@ param(
 # this script's scope, in order, so functions and $script: variables are shared
 # exactly as before the split. Keep this script to bootstrapping only.
 # ==============================================================================
+$script:SelfTestRequested = [bool]$SelfTest
 $script:GemmaRoot = $PSScriptRoot
 if ([string]::IsNullOrWhiteSpace([string]$script:GemmaRoot)) { $script:GemmaRoot = (Get-Location).ProviderPath }
 $script:GemmaLibModules = @(
@@ -28,6 +31,7 @@ $script:GemmaLibModules = @(
     '35-context.ps1',
     '40-ui.ps1',
     '45-editing.ps1',
+    '50-selftest.ps1',
     '90-main.ps1'
 )
 foreach ($script:GemmaLibModule in $script:GemmaLibModules) {
@@ -36,4 +40,9 @@ foreach ($script:GemmaLibModule in $script:GemmaLibModules) {
         throw "gemma-lite: missing module $($script:GemmaLibPath). Run gemma-lite.ps1 from its own folder so lib\ sits next to it."
     }
     . $script:GemmaLibPath
+}
+
+# -SelfTest: everything is loaded, run the behavioural checks instead of the loop.
+if ($script:SelfTestRequested) {
+    exit (Invoke-GemmaSelfTest)
 }

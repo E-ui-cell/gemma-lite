@@ -42,6 +42,7 @@ function Normalize-MiraReply {
 }
 
 # MAIN CHAT LOOP
+if ($script:SelfTestRequested) { return }   # -SelfTest: functions only, no loop
 # ==============================================================================
 while ($true) {
     if ($script:OneShotCompleted) { break }
