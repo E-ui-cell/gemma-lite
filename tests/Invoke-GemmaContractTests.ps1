@@ -36,12 +36,37 @@ if (-not (Test-Path -LiteralPath $Path)) {
     Write-Host ("Cannot find " + $Path) -ForegroundColor Red
     exit 1
 }
-$text = [IO.File]::ReadAllText($Path)
+# ENG-J2: the implementation lives in lib\, so the checks run over the entry
+# script plus every module, concatenated. Each file is also parsed on its own.
+$entryText = [IO.File]::ReadAllText($Path)
+$rootDir = Split-Path -Parent (Resolve-Path -LiteralPath $Path).Path
+$libDir = Join-Path $rootDir 'lib'
+$libFiles = @()
+if (Test-Path -LiteralPath $libDir) {
+    $libFiles = @(Get-ChildItem -LiteralPath $libDir -Filter '*.ps1' -File | Sort-Object Name)
+}
+$text = $entryText
+foreach ($lf in $libFiles) { $text = $text + "`n" + [IO.File]::ReadAllText($lf.FullName) }
 $lines = $text -split "`r?`n"
 
 Write-Host ""
 Write-Host ("gemma-lite contract tests  -  " + $Path) -ForegroundColor Cyan
-Write-Host ("lines: " + $lines.Count) -ForegroundColor DarkGray
+Write-Host ("entry lines: " + (($entryText -split "`r?`n").Count) + "   modules: " + $libFiles.Count + "   total lines: " + $lines.Count) -ForegroundColor DarkGray
+
+# ---------------------------------------------------------------- 0. module layout
+Check -Name "entry script stays small" -Ok ((($entryText -split "`r?`n").Count) -lt 120) -Detail "the entry file is growing again; move code into lib\"
+Check -Name "modules are present" -Ok ($libFiles.Count -ge 5) -Detail ("found " + $libFiles.Count + " files in lib\")
+$loaderBlock = ''
+$loaderIdx = $entryText.IndexOf('$script:GemmaLibModules')
+if ($loaderIdx -ge 0) {
+    $probe = $entryText.Substring($loaderIdx)
+    $closeIdx = $probe.IndexOf(')')
+    if ($closeIdx -gt 0) { $loaderBlock = $probe.Substring(0, $closeIdx) }
+}
+$listedModules = @([regex]::Matches($loaderBlock, "'([0-9a-z-]+\.ps1)'") | ForEach-Object { $_.Groups[1].Value })
+$diskModules = @($libFiles | ForEach-Object { $_.Name })
+Check -Name "loader lists every module" -Ok (@($diskModules | Where-Object { $listedModules -notcontains $_ }).Count -eq 0) -Detail ("on disk, not loaded: " + ((@($diskModules | Where-Object { $listedModules -notcontains $_ })) -join ', '))
+Check -Name "every listed module exists" -Ok (@($listedModules | Where-Object { $diskModules -notcontains $_ }).Count -eq 0) -Detail ("listed, missing: " + ((@($listedModules | Where-Object { $diskModules -notcontains $_ })) -join ', '))
 Write-Host ""
 
 # ---------------------------------------------------------------- 1. tool registry vs declarations vs dispatch
@@ -123,23 +148,30 @@ foreach ($k in $knobDefs) {
 Check -Name "every knob is read somewhere" -Ok ($unused.Count -eq 0) -Detail ("defined but never used: " + ($unused -join ', '))
 
 # ---------------------------------------------------------------- 6. the script parses
-$parseTokens = $null
-$parseErrors = $null
-try {
-    $resolved = (Resolve-Path -LiteralPath $Path).Path
-    [void][System.Management.Automation.Language.Parser]::ParseFile($resolved, [ref]$parseTokens, [ref]$parseErrors)
-} catch {
-    $parseErrors = @($_)
+$parseFiles = @((Resolve-Path -LiteralPath $Path).Path) + @($libFiles | ForEach-Object { $_.FullName })
+$parseDetailParts = @()
+$brokenFiles = 0
+foreach ($pf in $parseFiles) {
+    $fileTokens = $null
+    $fileErrors = $null
+    try {
+        [void][System.Management.Automation.Language.Parser]::ParseFile($pf, [ref]$fileTokens, [ref]$fileErrors)
+    } catch {
+        $fileErrors = @($_)
+    }
+    if ($fileErrors -and @($fileErrors).Count -gt 0) {
+        $brokenFiles++
+        $first = @($fileErrors)[0]
+        $parseDetailParts += ((Split-Path -Leaf $pf) + " line " + $first.Extent.StartLineNumber + ": " + $first.Message)
+    }
 }
-$parseDetail = ''
-if ($parseErrors -and @($parseErrors).Count -gt 0) {
-    $parseDetail = (@($parseErrors) | Select-Object -First 3 | ForEach-Object { "line " + $_.Extent.StartLineNumber + ": " + $_.Message }) -join ' | '
-}
-Check -Name "script parses without syntax errors" -Ok (-not $parseErrors -or @($parseErrors).Count -eq 0) -Detail $parseDetail
-if ($parseTokens) {
-    $fnNames = @($parseTokens | Where-Object { $_.Kind -eq 'Function' } | ForEach-Object { $_.Name })
-    Check -Name "expected functions are defined" -Ok ($fnNames -contains 'Invoke-GemmaContextCompaction' -and $fnNames -contains 'Save-GemmaSession' -and $fnNames -contains 'Invoke-GemmaRunCommandsTool') -Detail ("no function tokens: " + $fnNames.Count)
-}
+Check -Name "every file parses without syntax errors" -Ok ($brokenFiles -eq 0) -Detail (($parseDetailParts | Select-Object -First 3) -join ' | ')
+# The entry file holds no functions any more, so look across the concatenated text.
+$requiredFunctions = @('Invoke-GemmaContextCompaction', 'Save-GemmaSession', 'Invoke-GemmaRunCommandsTool', 'Invoke-GemmaToolProcess', 'Test-GemmaToolPolicy', 'Invoke-GemmaPowerShellTool')
+$missingFunctions = @($requiredFunctions | Where-Object { $text -notmatch ('function ' + [regex]::Escape($_) + '\b') })
+Check -Name "core functions are defined somewhere" -Ok ($missingFunctions.Count -eq 0) -Detail ("missing: " + ($missingFunctions -join ', '))
+$totalFunctions = ([regex]::Matches($text, '(?m)^function ')).Count
+Check -Name "no function was lost in the split" -Ok ($totalFunctions -ge 90) -Detail ("found " + $totalFunctions + " function definitions")
 
 # ---------------------------------------------------------------- 7. transport budgets stay conservative
 $checks = @(
