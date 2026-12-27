@@ -154,6 +154,7 @@ $MIRA_STATS_WARN_SHARE = 40                  # warn in .stats when tool output i
 $MIRA_HISTORY_PERSIST = $true               # keep prompt history across sessions (EDIT-J1)
 $MIRA_INPUT_HISTORY_FILE = '.gemma\input-history.txt'   # relative to the working directory
 $MIRA_HISTORY_FILE_MAX_LINES = 500          # trim the history file past this many entries
+$MIRA_TOOL_VERBOSE = 'summary'              # tool transcript: 'summary', 'off' (ENG-J4)
 $MIRA_CONFIG_FILE = $(if ($env:GEMMA_CONFIG) { $env:GEMMA_CONFIG } else { Join-Path (Join-Path $HOME '.gemma') 'config.json' })
 $MIRA_SESSIONS_DIR = Join-Path (Join-Path $HOME '.gemma') 'sessions'
 $MIRA_AUTOSAVE = $true                      # save the conversation after every completed turn

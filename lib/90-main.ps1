@@ -1387,6 +1387,8 @@ public static class GemmaNativeWindowsDpi {
 
                 foreach ($call in $functionCalls) {
                     $toolName = [string]$call.name
+                    $toolWatch = [Diagnostics.Stopwatch]::StartNew()
+                    Show-GemmaToolCall -Name $toolName -ToolArgs $call.args
 
                     # Registry + policy checks before any handler runs: an unknown name,
                     # a denied tool class or a missing argument turns into a message the
@@ -1600,6 +1602,8 @@ public static class GemmaNativeWindowsDpi {
                         }
                     }
 
+
+                    Show-GemmaToolResult -Name $toolName -Result $toolResult -Seconds $(if ($null -ne $toolWatch) { $toolWatch.Elapsed.TotalSeconds } else { 0 })
 
                     # Gemini function_response.response must be a JSON object
                     # (google.protobuf.Struct), never a bare string or scalar.

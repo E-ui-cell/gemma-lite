@@ -14,6 +14,68 @@ function Get-GemmaConsoleWidth {
     return $w
 }
 
+# ENG-J4: one renderer for the tool transcript, so every call looks the same in
+# the console no matter which handler produced it.
+function Format-GemmaToolArgsBrief {
+    param($ToolArgs, [int]$Max = 90)
+    if ($null -eq $ToolArgs) { return '' }
+    $pairs = New-Object System.Collections.Generic.List[string]
+    if ($ToolArgs -is [System.Collections.IDictionary]) {
+        foreach ($k in $ToolArgs.Keys) { [void]$pairs.Add([string]$k + '=' + [string]$ToolArgs[$k]) }
+    } else {
+        foreach ($prop in @($ToolArgs.PSObject.Properties)) {
+            if ($null -eq $prop) { continue }
+            try { [void]$pairs.Add([string]$prop.Name + '=' + [string]$prop.Value) } catch { }
+        }
+    }
+    if ($pairs.Count -eq 0) { return '' }
+    $brief = [string]::Join(' ', $pairs.ToArray())
+    $brief = $brief -replace "[`r`n]+", ' '
+    if ($brief.Length -gt $Max) { $brief = $brief.Substring(0, $Max) + '...' }
+    return $brief
+}
+
+function Show-GemmaToolCall {
+    param([string]$Name, $ToolArgs)
+    if ([string]$MIRA_TOOL_VERBOSE -eq 'off') { return }
+    $brief = Format-GemmaToolArgsBrief -ToolArgs $ToolArgs
+    Write-Host ('  > ' + $Name) -NoNewline -ForegroundColor DarkGray
+    if ($brief) { Write-Host (' ' + $brief) -NoNewline -ForegroundColor DarkGray }
+    Write-Host ''
+}
+
+function Show-GemmaToolResult {
+    param([string]$Name, $Result, [double]$Seconds = 0)
+    if ([string]$MIRA_TOOL_VERBOSE -eq 'off') { return }
+    $status = 'ok'
+    $note = ''
+    $bytes = 0
+    if ($Result -is [System.Collections.IDictionary]) {
+        if ($Result.Contains('error') -and -not [string]::IsNullOrWhiteSpace([string]$Result['error'])) {
+            $status = 'error'
+            $note = [string]$Result['error']
+        }
+        foreach ($outputKey in @('output', 'content', 'text')) {
+            if ($Result.Contains($outputKey) -and $null -ne $Result[$outputKey]) { $bytes = ([string]$Result[$outputKey]).Length; break }
+        }
+        if ($Result.Contains('exit_code') -and $null -ne $Result['exit_code']) { $note = 'exit ' + [string]$Result['exit_code'] }
+        if ($Result.Contains('approved') -and -not [bool]$Result['approved']) { $status = 'denied' }
+        if ($Result.Contains('timed_out') -and [bool]$Result['timed_out']) { $status = 'timeout' }
+    } elseif ($null -ne $Result) {
+        try { $bytes = ([string]$Result).Length } catch { }
+    }
+    if ($note.Length -gt 70) { $note = $note.Substring(0, 70) + '...' }
+    $note = $note -replace "[`r`n]+", ' '
+    $colour = 'DarkGray'
+    if ($status -eq 'error' -or $status -eq 'timeout') { $colour = 'Yellow' }
+    elseif ($status -eq 'denied') { $colour = 'DarkCyan' }
+    $line = '  < ' + $Name + ' ' + $status
+    if ($bytes -gt 0) { $line += (' ' + [string][Math]::Round($bytes / 1KB, 1) + ' KB') }
+    if ($Seconds -gt 0) { $line += (' ' + [string][Math]::Round($Seconds, 2) + 's') }
+    if ($note) { $line += ('  ' + $note) }
+    Write-Host $line -ForegroundColor $colour
+}
+
 function Show-GemmaThoughtTicker {
     param([string]$Text, [switch]$Finalize, [switch]$NewLine)
     # Folded single-line reasoning display ("TV news ticker"). Each thought block
