@@ -16,31 +16,91 @@ Facts in this document are labelled with where they come from:
 
 ## 1. The situation
 
-Three PowerShell implementations exist, and they are the same program three times over:
+The problem is not three repositories. It is **twelve branches**, nine of them inside `gemma`
+alone, and every clone is a *rewrite* rather than a fork of the previous one.
 
-| repo | size | shape | entry point | automated tests | CI |
-| --- | --- | --- | --- | --- | --- |
-| `gemma` | 1420 KB | modular: `agent/`, `ui/`, `providers/`, `config/`, `prompts/`, `windows/` **[repo]** | `gemma.ps1` **[repo]** | none — `tests/` holds one markdown file **[repo]** | none **[repo]** |
-| `mira` | 5033 KB | monolith `mira.ps1` (331 KB) + a second copy `gemma/gemma.ps1` (142 KB) + 4 backup scripts **[repo]** | `mira.ps1` **[repo]** | `tests/Test-ScriptSyntax.ps1` (857 B) **[repo]** | 3 workflows: ps51-syntax, release, gui-runner **[repo]** |
-| `gemma-lite` (this branch) | 927 KB | 12 modules in `lib/`, 57-line entry **[code]** | `gemma-lite.ps1` **[code]** | 37 contract checks + 46 self-test checks **[code]** | none |
+Measured through the GitHub API on 2026-12-27 **[repo]**:
 
-Two details that matter more than they look:
+| repo | branch | files | `.ps1` | `.ps1` KB | tests | `.md` | biggest script | last commit |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| gemma | `main` | 41 | 20 | 549 | 0 | 18 | `agent/Turn.ps1` (161 KB) | 2026-12-26 |
+| gemma | `gemma-4` | **2** | 1 | 393 | 0 | 0 | `gemma-lite-4-zai.ps1` (393 KB, 7 256 lines) | 2026-12-26 |
+| gemma | `gemma-merged-glm5` | 53 | 34 | 919 | 0 | 17 | `agent/Turn.ps1` (152 KB) | 2026-12-23 |
+| gemma | `gemma-opencode-next` | 33 | 22 | 515 | 0 | 6 | `agent/Turn.ps1` (125 KB) | 2026-12-15 |
+| gemma | `hydro` | 42 | 33 | 842 | 0 | 8 | `agent/Turn.ps1` (158 KB) | 2026-12-15 |
+| gemma | `improve-turn-transport` | 23 | 20 | 415 | 0 | 2 | `agent/Turn.ps1` (100 KB) | 2026-11-26 |
+| gemma | `opencode-gemma` | 46 | 24 | 680 | 0 | 15 | `agent/Turn.ps1` (151 KB) | 2026-12-26 |
+| gemma | `turn-stability` | 25 | 21 | 432 | 0 | 3 | `agent/Turn.ps1` (100 KB) | 2026-11-30 |
+| gemma | `work` | 23 | 20 | 417 | 0 | 2 | `agent/Turn.ps1` (101 KB) | 2026-12-04 |
+| gemma-lite | `main` | 8 | 2 | 425 | 0 | 4 | `gemma-lite.ps1` (240 KB) | 2026-12-24 |
+| gemma-lite | `gemma-4` | 7 | 2 | 761 | 0 | 4 | `gemma-lite-4-zai.ps1` (392 KB) | 2026-12-23 |
+| gemma-lite | `gemma-lite-2` | 12 | 3 | 960 | 0 | 7 | `gemma-lite-3-steer.ps1` (366 KB) | 2026-12-20 |
+| gemma-lite | `arena/3eb4909e-gemma-lite` | 34 | 15 | 656 | 1 | 17 | `lib/90-main.ps1` (132 KB) | this branch |
 
-- `mira` tracks `ai.log` (12 KB of run output) and four `backups/*.ps1` copies of earlier
-  variants **[repo]**. A repository that keeps its own history as files inside the tree cannot
-  answer "which version does this behaviour come from".
-- `gemma` keeps its thinking in the repo root: `TODO.md` (46 KB), `report-20261218.md`,
-  `review-grounding.md`, `tavily.md`, `memory.md`, `warning.md` **[repo]**. That is real design
-  knowledge, and it currently exists nowhere else.
+### 1.1 Why these cannot simply be merged
 
-So the mess is not laziness. It is three codebases that each solved a different part, with no
-shared yardstick for "is this behaviour correct", which makes porting feel like gambling.
+`git merge` needs a common ancestor. These branches do not have one that resembles them: each
+clone is a fresh program that happens to speak the same API. `gemma:gemma-4` is literally two
+files — one 393 KB script and nothing else — written in one pass. `gemma-lite:gemma-lite-2` is a
+different 374 KB script. Diffing them produces a wall of unrelated changes, not a change set.
 
-Sibling projects in other languages (`pi-go`, `pi-rust`, `opencode-rust`, `agy-open-astra`)
-**[repo]** are useful as reference designs but are not merge candidates: different runtime,
-different constraints (Win7), no code reuse possible.
+Consequences that follow from that measurement:
 
----
+1. **"Merging the clones" means porting features into a chosen target.** It is a rewriting task
+   with a specification, and the specification is §3 of this document. There is no git operation
+   that does it.
+2. **A modular layout does not fix it by itself.** `gemma` main is modular and still puts 161 KB
+   into one `agent/Turn.ps1`. `gemma-merged-glm5` is what a previous merge attempt produced:
+   34 scripts, 919 KB — more files and more bytes than what it came from.
+3. **No clone branch has a test suite.** Nothing on the list can tell you whether a behaviour
+   still works after a change, which is exactly why porting between them has felt like gambling.
+   The target branch has two checks and is the only entry on the list that does.
+   It is not innocent of the same disease, though: it still carries `bakup/gemma-lite_bak_presse.ps1`
+   and `bakup/gemma-lite.zip` — the `bakup` spelling is in the path — which are the exact habit
+   that made the branch landscape unreadable. They should be deleted before this branch is
+   published, and the git history keeps the content either way.
+4. **A clone that was generated in one pass has no provenance.** The branch message cannot tell
+   you which behaviour was intentional, which was improvised to make the file parse, and which
+   contradicts a real constraint (the transcript rules in I1–I3 are the usual casualty).
+
+### 1.2 The economics of one-pass clones
+
+A 7 000-line script generated in one pass is not reviewable by a human, cannot be diffed
+meaningfully against its predecessor, and cannot be partially adopted: adopting it means adopting
+whatever it does about history, streaming, tools and permissions simultaneously. That is the
+opposite of a feature. The target branch exists to make the unit of adoption small — one knob,
+one module, one test — which is the only practical way to absorb anything from a clone.
+
+### 1.3 Salvage list: what the unstable branches contain that the target does not
+
+Two features are worth taking. Both were found by probing the clone scripts, not by reading
+their branch names **[sampled]**:
+
+| feature | where | what it actually is | in target |
+| --- | --- | --- | --- |
+| **z.ai / GLM provider** | `gemma:gemma-4` (`gemma-lite-4-zai.ps1`) | a complete provider integration: `$MIRA_DEFAULT_PROVIDER = 'zai'`, `Get-GemmaZaiApiKeys`, `Get-GemmaZaiApiKeysCached`, `Get-GemmaZaiModels`, availability check, four dispatch sites, free tier `glm-4.5-flash` | no — target has antigravity, gemini, nvidia |
+| **mid-turn steer queue** | `gemma:gemma-4` and `gemma-lite:gemma-lite-2` | user types *while the model is working*; `Submit-GemmaSteerText` → `Claim-GemmaQueuedItemForSteer` → `Take-GemmaPendingSteers` → `Join-GemmaSteerTexts` → `Add-GemmaSteerToTurn` injects that text into the turn in progress | no — target only has `$script:PendingInput`, which applies *between* turns |
+
+The steer queue is the more interesting of the two, and the more dangerous: anything that adds
+text to a turn in progress touches rollback (I6) and duplicate-output (I7). Ported, it needs the
+same rules the retry path learned: never inject after output has been rendered, and never leave a
+half-injected turn in the transcript.
+
+Everything else in those branches is a re-derivation of code the target already has, at 7 000
+lines a copy. Reading it for ideas is worthwhile; adopting it wholesale is not.
+
+### 1.4 Sibling projects (not merge candidates)
+
+`pi-go`, `pi-rust`, `opencode-rust`, `agy-open-astra` **[repo]** are reference designs in other
+languages. Different runtime, different constraints (Win7), no code reuse possible. They are
+useful for comparing approach — `docs/review/09-agent-architecture-comparison.md` already does
+this for OpenCode, Cline, Gemini CLI and Claude Code.
+
+### 1.5 One rule for the future
+
+A branch is a **feature**, not a copy. If a branch cannot state in one line what it adds, and
+cannot keep the checks green, it is a clone — and a clone is a liability that costs a day to
+generate and a week to absorb. Nine branches in `gemma` is what that rule prevents.
 
 ## 2. Reference architecture (this branch)
 
@@ -203,6 +263,11 @@ Read this as the merge shopping list, not as a ranking.
 - The design writing in its root (`TODO.md`, `review-grounding.md`, `tavily.md`, `memory.md`).
 - Tavily as a search backend.
 
+**From the clone branches** (§1.3) — only two things are worth the port:
+- the z.ai / GLM provider from `gemma:gemma-4` (`Get-GemmaZaiApiKeys`, model catalogue, availability);
+- the mid-turn steer queue from `gemma:gemma-4` and `gemma-lite:gemma-lite-2`, which needs the
+  rollback and duplicate-output rules applied before it can be trusted.
+
 **From `mira`**
 - CI: `ps51-syntax.yml` (a hard 5.1 parse gate) and `release.yml` (packaging). Both are cheap to
   port and would have caught real regressions.
@@ -229,9 +294,10 @@ them. Nothing else can be judged until this is stable.
 
 **Phase 1 — port features into the reference, one at a time, behind knobs.**
 Each feature from §5 arrives as a module or a knob-gated addition, with a test that fails
-without it. Order by risk, lowest first: prompt library → Tavily → CI workflows → model picker →
-line editor → TTS → Win7 layer. Each is independent; none requires touching the transcript
-shape.
+without it. Order by risk, lowest first: prompt library → CI workflows → Tavily → z.ai provider →
+model picker → line editor → TTS → Win7 layer, and the steer queue last, because it is the only
+one that writes into a turn that is already in flight. Everything except steer is independent of
+the transcript shape.
 
 **Phase 2 — retire the monoliths.**
 `gemma` and `mira` become read-only archives. Their unique features live in the reference, their
@@ -275,8 +341,8 @@ means it can be written *against* §3 and §4 and cannot drift from them.
 
 1. Which clones must keep running on Windows 7 / PowerShell 5.1? This decides whether the Win7
    layer is a port or a constraint.
-2. Is `mira.ps1` still the daily driver, or is `gemma`? The answer decides which one gets
-   retired first.
+2. Of the nine `gemma` branches, which one is the daily driver? The others can be archived as
+   soon as their unique behaviour is listed — that list is the work, not the archiving.
 3. Do the prompt variants in `gemma/prompts/` represent current practice or experiments? Porting
    eight prompts without knowing which are live adds choice, not capability.
 4. Does any clone depend on an on-disk format (session files, history files) that a merged
