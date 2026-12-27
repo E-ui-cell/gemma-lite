@@ -2,6 +2,13 @@
 # 10 TRANSPORT (split out of gemma-lite.ps1, ENG-J2)
 # ==============================================================================
 
+# Whether the current streaming attempt has already put text on the console. Reset per
+# attempt by Invoke-GemmaStreamRetry and set by the streamers at the exact point they
+# write, so a failed attempt can tell 'nothing shown yet, safe to retry' from 'half an
+# answer is on screen, a retry would print it twice'.
+$script:GemmaStreamAnswerRendered = $false
+$script:GemmaStreamThoughtRendered = $false
+
 
 # ==============================================================================
 # FAILURE HINTS (NET-J3)
@@ -77,17 +84,41 @@ function Test-GemmaRetryableFailure {
 # Retry a whole streaming attempt. Only transient failures qualify: a timeout or a
 # cancelled request means the socket was already aborted and re-sending would pay
 # for the same silence twice.
+function Test-GemmaStreamRetrySafe {
+    # A stream renders as it arrives: reasoning through the folded ticker, the answer
+    # through [Console]::Write. Once either has reached the console, a failed attempt
+    # must not be retried - the second attempt would print the same text again, and the
+    # user sees a duplicated answer they have no way to tell from a model repeating
+    # itself. Transport-level failures that happen before any output are the ones worth
+    # another go.
+    param(
+        [bool]$AnswerRendered = $false,
+        [bool]$ThoughtRendered = $false
+    )
+    if ($AnswerRendered) { return $false }
+    if ($ThoughtRendered) { return $false }
+    return $true
+}
+
 function Invoke-GemmaStreamRetry {
     param([scriptblock]$Action, [string]$Label = 'stream')
     $attempts = [int]$MIRA_STREAM_RETRY_ATTEMPTS
     if ($attempts -lt 1) { $attempts = 1 }
     $lastError = $null
     for ($a = 0; $a -lt $attempts; $a++) {
+        # The streamers clear these on entry; clearing here as well keeps the marker
+        # honest even if a caller passes an action that does not stream.
+        $script:GemmaStreamAnswerRendered = $false
+        $script:GemmaStreamThoughtRendered = $false
         try {
             return (& $Action)
         } catch {
             $msg = [string]$_.Exception.Message
             $lastError = $msg
+            if (-not (Test-GemmaStreamRetrySafe -AnswerRendered ([bool]$script:GemmaStreamAnswerRendered) -ThoughtRendered ([bool]$script:GemmaStreamThoughtRendered))) {
+                # Partial output is on screen; a retry would duplicate it.
+                throw
+            }
             if ($msg -match 'GEMMA_CANCEL_REQUEST' -or $msg -match '^Stream timeout:') { throw }
             if (-not (Test-GemmaRetryableFailure -Message $msg) -or $a -ge ($attempts - 1)) { throw }
             $delayMs = [int]$MIRA_STREAM_RETRY_BASE_MS * [int][Math]::Pow(2, $a)
@@ -279,6 +310,7 @@ function Invoke-GemmaSseStream {
             if (-not $reasonDelta -and $null -ne $delta.reasoning) { $reasonDelta = [string]$delta.reasoning }
             if ($reasonDelta) {
                 # NVIDIA always renders thought tokens live (never gated by .verbose).
+                $script:GemmaStreamThoughtRendered = $true
                 Show-GemmaThoughtTicker -Text $reasonDelta
                 [void]$reasonBuilder.Append($reasonDelta)
             }
@@ -291,6 +323,7 @@ function Invoke-GemmaSseStream {
             }
             if ($contentDelta) {
                 Show-GemmaThoughtTicker -Finalize -NewLine
+                $script:GemmaStreamAnswerRendered = $true
                 if (-not $printedAnswer) { $printedAnswer = $true }
                 [Console]::ForegroundColor = "Cyan"
                 [Console]::Write($contentDelta)
@@ -919,13 +952,14 @@ function Invoke-GemmaAntigravityStream {
                     if (-not [string]::IsNullOrWhiteSpace($tsSig)) { $script:_agyThoughtSignature = $tsSig }
                 }
                 if (-not [string]::IsNullOrWhiteSpace([string]$part.text)) {
-                    if ([bool]$script:VerboseOutput) { Show-GemmaThoughtTicker -Text ([string]$part.text) }
+                    if ([bool]$script:VerboseOutput) { $script:GemmaStreamThoughtRendered = $true; Show-GemmaThoughtTicker -Text ([string]$part.text) }
                     [void]$script:_agyReason.Append([string]$part.text)
                     $script:_agyPrintedReason = $true
                 }
             }
             elseif (-not [string]::IsNullOrWhiteSpace([string]$part.text)) {
                 Show-GemmaThoughtTicker -Finalize -NewLine
+                $script:GemmaStreamAnswerRendered = $true
                 if (-not $script:_agyPrintedAnswer) { $script:_agyPrintedAnswer = $true }
                 [Console]::ForegroundColor = "Cyan"
                 [Console]::Write([string]$part.text)

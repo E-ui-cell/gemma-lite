@@ -1290,7 +1290,23 @@ public static class GemmaNativeWindowsDpi {
                 }
                 $streamFallback = $true
                 [void](Write-GemmaFailure -Message ([string]$_.Exception.Message) -Label 'SSE')
-                if (Test-GemmaSseFallbackEligible -ErrorRecord $_) {
+                # Never fall back once answer text has reached the console: the blocking
+                # request re-renders the whole answer, so the user would read it twice
+                # (and pay for it twice) with no way to tell which half was real.
+                if ([bool]$script:GemmaStreamAnswerRendered) {
+                    # Part of the answer is already on screen. A blocking request renders
+                    # it again from the top and bills it a second time, so the honest move
+                    # is to stop: roll the turn back so the transcript stays clean, say
+                    # what failed, and let .retry resend it deliberately.
+                    Rollback-MiraTurn -History $Contents -StartCount $turnStartCount
+                    Write-Host ''
+                    Write-Host ('[SSE] ' + [string]$_.Exception.Message) -ForegroundColor Red
+                    Write-Host '[SSE] answer text had already been rendered - the turn was not retried or re-sent; use .retry to send it again cleanly' -ForegroundColor DarkYellow
+                    $script:LastExitCode = 1
+                    $toolLoop = $false
+                    break
+                }
+                elseif (Test-GemmaSseFallbackEligible -ErrorRecord $_) {
                     Write-Host "[SSE] Falling back to blocking (stream = false) request..." -ForegroundColor Yellow
                     try {
                         if ($usingNvidia) {

@@ -172,6 +172,18 @@ function Invoke-GemmaSelfTest {
         Test-One -Name 'Test-GemmaRetryableFailure runs' -Ok $false -Detail $_.Exception.Message
     }
 
+    # ---- 7c. a retry must not duplicate text that is already on screen
+    try {
+        $safeClean = [bool](Test-GemmaStreamRetrySafe -AnswerRendered $false -ThoughtRendered $false)
+        $safeAnswer = [bool](Test-GemmaStreamRetrySafe -AnswerRendered $true -ThoughtRendered $false)
+        $safeThought = [bool](Test-GemmaStreamRetrySafe -AnswerRendered $false -ThoughtRendered $true)
+        Test-One -Name 'retry is allowed before any output' -Ok $safeClean
+        Test-One -Name 'retry is refused after answer text' -Ok (-not $safeAnswer)
+        Test-One -Name 'retry is refused after reasoning output' -Ok (-not $safeThought)
+    } catch {
+        Test-One -Name 'stream retry safety runs' -Ok $false -Detail $_.Exception.Message
+    }
+
     # ---- 8. wire serialisation stays minified and lossless
     try {
         $wireProbe = [ordered]@{
