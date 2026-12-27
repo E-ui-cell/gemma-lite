@@ -219,6 +219,17 @@ function Assert-GemmaHistory {
     return $problems.ToArray()
 }
 
+# After a repair attempt, say what is still wrong instead of pretending it is clean.
+function Show-GemmaHistoryProblems {
+    param($History, [string]$Label = 'Session')
+    $problems = @()
+    try { $problems = @(Assert-GemmaHistory -History $History) } catch { return 0 }
+    if ($problems.Count -eq 0) { return 0 }
+    Write-Host ("[{0}] {1} transcript invariant violation(s) remain after repair:" -f $Label, $problems.Count) -ForegroundColor Yellow
+    foreach ($hp in ($problems | Select-Object -First 5)) { Write-Host ('  - ' + [string]$hp) -ForegroundColor DarkYellow }
+    return $problems.Count
+}
+
 function Repair-GemmaMessages {
     param([System.Collections.ArrayList]$History, [int]$FromIndex = 0)
     if ($History.Count -le 0) { return 0 }

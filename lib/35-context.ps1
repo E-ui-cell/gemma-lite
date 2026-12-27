@@ -600,6 +600,13 @@ if ($Resume) {
                 foreach ($turn in @($resumeData.Contents)) {
                     if ($null -ne $turn -and -not [string]::IsNullOrWhiteSpace([string]$turn.role)) { [void]$Contents.Add($turn) }
                 }
+                # AGE-J8 also applies to -Resume: the plan is session state.
+                try {
+                    if ($null -ne $resumeData.PSObject.Properties['Plan'] -and -not [string]::IsNullOrWhiteSpace([string]$resumeData.Plan)) {
+                        $script:GemmaPlan = [string]$resumeData.Plan
+                    }
+                } catch { }
+                $script:ResumeRestored = $true
                 if (Get-Command Repair-GemmaMessages -ErrorAction SilentlyContinue) { [void](Repair-GemmaMessages -History $Contents -FromIndex 0) }
                 Write-Host ("[Resume] {0} turn(s) restored from {1}" -f $Contents.Count, $resumePath) -ForegroundColor DarkGray
             }

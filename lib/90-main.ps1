@@ -43,6 +43,9 @@ function Normalize-MiraReply {
 
 # MAIN CHAT LOOP
 if ($script:SelfTestRequested) { return }   # -SelfTest: functions only, no loop
+# -Resume restored turns during module load, before the repair helpers existed; report
+# any invariant that survived the repair now that every module is in scope.
+if ($script:ResumeRestored) { [void](Show-GemmaHistoryProblems -History $script:Contents -Label 'Resume') }
 # ==============================================================================
 while ($true) {
     if ($script:OneShotCompleted) { break }
@@ -448,12 +451,26 @@ while ($true) {
 
     if ($trimmedInput -eq ".tools") {
         Write-Host "`n[Tools]" -ForegroundColor DarkCyan
-        foreach ($tk in $script:GemmaToolSpec.Keys) {
+        Write-Host ("  {0,-20} {1,-7} {2,-6} {3}" -f 'tool', 'kind', 'gate', 'arguments') -ForegroundColor DarkGray
+        foreach ($tk in ($script:GemmaToolSpec.Keys | Sort-Object)) {
             $spec = $script:GemmaToolSpec[$tk]
-            $argsText = if (@($spec.Required).Count -gt 0) { ' <' + (@($spec.Required) -join '> <') + '>' } else { '' }
-            Write-Host ("  {0,-20} {1,-7} {2}" -f [string]$tk, [string]$spec.Kind, $argsText) -ForegroundColor Gray
+            $argsText = if (@($spec.Required).Count -gt 0) { '<' + (@($spec.Required) -join '> <') + '>' } else { '-' }
+            # The gate column is the security-relevant part: 'auto' runs without a
+            # prompt, 'ask' honours .permission, 'deny' means read-only mode blocks it.
+            $gate = 'ask'
+            if ($script:GemmaAutoApproveTools -contains [string]$tk) { $gate = 'auto' }
+            elseif ([string]$spec.Kind -eq 'read') { $gate = 'auto' }
+            elseif ($script:ReadOnlyMode -and ([string]$spec.Kind -eq 'write' -or [string]$spec.Kind -eq 'exec' -or [string]$spec.Kind -eq 'screen')) { $gate = 'deny' }
+            $gateColour = 'Gray'
+            if ($gate -eq 'deny') { $gateColour = 'DarkRed' }
+            elseif ($gate -eq 'auto') { $gateColour = 'DarkGreen' }
+            Write-Host ("  {0,-20} {1,-7} " -f [string]$tk, [string]$spec.Kind) -NoNewline -ForegroundColor Gray
+            Write-Host ("{0,-6} " -f $gate) -NoNewline -ForegroundColor $gateColour
+            Write-Host $argsText -ForegroundColor Gray
             Write-Host ("  {0,-20}         {1}" -f '', [string]$spec.Summary) -ForegroundColor DarkGray
         }
+        Write-Host ''
+        if ($script:ReadOnlyMode) { Write-Host '  (.readonly is on: write, exec and screen tools are denied)' -ForegroundColor DarkYellow }
         Write-Host '' 
         continue
     }
@@ -538,6 +555,7 @@ while ($true) {
         if (Get-Command Repair-GemmaMessages -ErrorAction SilentlyContinue) {
             try { $repairedTurns = [int](Repair-GemmaMessages -History $Contents -FromIndex 0) } catch { $repairedTurns = 0 }
         }
+        [void](Show-GemmaHistoryProblems -History $Contents -Label 'Session')
         $repairNote = if ($repairedTurns -gt 0) { ", repaired $repairedTurns" } else { '' }
         Write-Host "`n[Session loaded from $fileName -> $($Contents.Count) turn(s)$repairNote]" -ForegroundColor Green
         continue
