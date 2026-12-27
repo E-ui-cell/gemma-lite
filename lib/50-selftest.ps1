@@ -66,6 +66,17 @@ function Invoke-GemmaSelfTest {
         )
         $brokenProblems = @(Assert-GemmaHistory -History $broken)
         Test-One -Name 'Assert-GemmaHistory catches an unanswered call' -Ok ($brokenProblems.Count -ge 1) -Detail ('problems: ' + $brokenProblems.Count)
+
+        # Two calls answered in one following turn: the parallel-tool case, which a
+        # naive "stop at the next user turn" rule wrongly rejects.
+        $parallel = @(
+            @{ role = 'user'; parts = @(@{ text = 'do both' }) },
+            @{ role = 'model'; parts = @(@{ functionCall = @{ id = 'p1'; name = 'read_file'; args = @{} } }, @{ functionCall = @{ id = 'p2'; name = 'list_dir'; args = @{} } }) },
+            @{ role = 'user'; parts = @(@{ functionResponse = @{ id = 'p1'; name = 'read_file'; response = @{ output = 'a' } } }, @{ functionResponse = @{ id = 'p2'; name = 'list_dir'; response = @{ output = 'b' } } }) },
+            @{ role = 'model'; parts = @(@{ text = 'both done' }) }
+        )
+        $parallelProblems = @(Assert-GemmaHistory -History $parallel)
+        Test-One -Name 'Assert-GemmaHistory accepts two parallel calls' -Ok ($parallelProblems.Count -eq 0) -Detail ($parallelProblems -join ' | ')
     } catch {
         Test-One -Name 'Assert-GemmaHistory runs' -Ok $false -Detail $_.Exception.Message
     }

@@ -184,12 +184,22 @@ function Assert-GemmaHistory {
             elseif ([string]$turns[$i - 1].role -ne 'model') { [void]$problems.Add("turn $i has functionResponse(s) but turn " + ($i - 1) + ' is not a model turn') }
         }
         foreach ($cid in $callIds) {
+            # Tool results live in the user turn that immediately follows the model
+            # turn, so a plain 'stop at the next user turn' rule rejects every valid
+            # sequence. A user turn only ends the pairing window when it carries no
+            # functionResponse parts of its own.
             $satisfied = $false
             for ($j = $i + 1; $j -lt $turns.Count -and -not $satisfied; $j++) {
-                if ([string]$turns[$j].role -eq 'user') { break }
-                foreach ($p2 in @($turns[$j].parts)) {
-                    if ($null -ne $p2 -and $null -ne $p2.functionResponse -and [string]$p2.functionResponse.id -eq $cid) { $satisfied = $true; break }
+                $nextTurn = $turns[$j]
+                if ($null -eq $nextTurn) { break }
+                $nextHasResponses = $false
+                foreach ($p2 in @($nextTurn.parts)) {
+                    if ($null -eq $p2 -or $null -eq $p2.functionResponse) { continue }
+                    $nextHasResponses = $true
+                    if ([string]$p2.functionResponse.id -eq $cid) { $satisfied = $true; break }
                 }
+                if ($satisfied) { break }
+                if ([string]$nextTurn.role -eq 'user' -and -not $nextHasResponses) { break }
             }
             if (-not $satisfied) { [void]$problems.Add("functionCall $cid in turn $i never gets a functionResponse before the next user turn") }
         }
