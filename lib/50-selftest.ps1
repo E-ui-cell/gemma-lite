@@ -244,6 +244,16 @@ function Invoke-GemmaSelfTest {
         $script:ReadOnlyMode = $true
         Test-One -Name 'gate: read-only denies write_file' -Ok ((Get-GemmaToolGate -ToolName 'write_file') -eq 'deny')
         Test-One -Name 'gate: read-only still allows read_file' -Ok ((Get-GemmaToolGate -ToolName 'read_file') -eq 'auto')
+        # Screen capture in autopilot is its own decision, not the same consent as
+        # running a command: with the knob off it still asks.
+        $savedShot = [bool]$MIRA_AUTOPILOT_SCREENSHOT
+        $script:ReadOnlyMode = $false
+        $script:ExecutionPermission = 'autopilot'
+        $MIRA_AUTOPILOT_SCREENSHOT = $false
+        Test-One -Name 'gate: autopilot still asks for screenshot when the knob is off' -Ok ((Get-GemmaToolGate -ToolName 'screenshot') -eq 'ask')
+        $MIRA_AUTOPILOT_SCREENSHOT = $true
+        Test-One -Name 'gate: autopilot screenshots freely when the knob is on' -Ok ((Get-GemmaToolGate -ToolName 'screenshot') -eq 'auto')
+        $MIRA_AUTOPILOT_SCREENSHOT = $savedShot
         $script:ExecutionPermission = $savedPermission
         $script:ReadOnlyMode = $savedReadOnly
     } catch {

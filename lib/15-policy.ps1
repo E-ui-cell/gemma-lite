@@ -243,8 +243,14 @@ function Get-GemmaToolGate {
     $kind = [string](Get-GemmaToolKind -ToolName $ToolName)
     # Read-only mode first: it is a promise about the machine, and it survives autopilot.
     if ($script:ReadOnlyMode -and ($kind -eq 'write' -or $kind -eq 'exec' -or $kind -eq 'screen')) { return 'deny' }
-    # Autopilot executes everything without confirmation, so 'ask' would be a lie here.
-    if ($script:ExecutionPermission -ne 'ask') { return 'auto' }
+    # Autopilot executes everything without confirmation, so 'ask' would be a lie here -
+    # except for the screen, which captures whatever is on the display and sends it to
+    # the provider. That stays a separate decision: $MIRA_AUTOPILOT_SCREENSHOT = false
+    # keeps the prompt even in autopilot.
+    if ($script:ExecutionPermission -ne 'ask') {
+        if ($kind -eq 'screen' -and -not [bool]$MIRA_AUTOPILOT_SCREENSHOT) { return 'ask' }
+        return 'auto'
+    }
     if ($script:GemmaAutoApproveTools -contains $ToolName) { return 'auto' }
     if ($kind -eq 'read') { return 'auto' }
     return 'ask'
@@ -254,8 +260,17 @@ function Test-GemmaToolApproval {
     param([string]$ToolName, $ToolArgs, [string]$Detail = '')
     # Returns $true (execute) or $false (deny). Never throws.
 
-    # AUTOPILOT mode: everything executes without confirmation (existing behavior).
-    if ($script:ExecutionPermission -ne 'ask') { return $true }
+    # AUTOPILOT mode: everything executes without confirmation (existing behavior),
+    # except screen capture when $MIRA_AUTOPILOT_SCREENSHOT is off - the screen holds
+    # whatever happens to be open, and sending it is not the same consent as running a
+    # command.
+    if ($script:ExecutionPermission -ne 'ask') {
+        if ((Get-GemmaToolKind -ToolName $ToolName) -eq 'screen' -and -not [bool]$MIRA_AUTOPILOT_SCREENSHOT) {
+            # fall through to the dialog
+        } else {
+            return $true
+        }
+    }
 
     # Read-only inspection tools: auto-approve (list, plus anything the registry
     # classifies as read-only).

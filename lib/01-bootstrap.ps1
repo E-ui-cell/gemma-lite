@@ -30,7 +30,7 @@ $script:LastAnswer = ''
 $script:LastError = ''
 $script:LastFailureKind = ''
 # Bumped whenever behaviour changes, so a run against a stale checkout is obvious.
-$script:GemmaBuildTag = 'r2026-12-27.19'
+$script:GemmaBuildTag = 'r2026-12-27.20'
 $script:LastToolRounds = 0
 $script:LastStarted = Get-Date
 $script:LastExitCode = 0
@@ -139,6 +139,8 @@ $MIRA_GATE_SCREEN_TOOLS = $true             # ask before screen capture / clipbo
 $MIRA_TRACE = $false                        # one line per request: provider, model, transport, seconds
 $MIRA_UNTRUSTED_ENVELOPE = $true            # wrap tool output in untrusted-data markers (SEC-J3)
 $MIRA_INJECTION_WARN = $true                # flag instruction-shaped text inside tool output (SEC-J3)
+$MIRA_AUTOPILOT_SCREENSHOT = $true          # autopilot also skips the screenshot prompt; set false to keep
+                                             # asking before the screen is captured and sent to the provider
 $MIRA_TOOL_PROFILE = 'full'                  # 'full' declares every tool; 'core' declares only those a
                                              # typical session uses, which halves the fixed per-turn prefix
 $MIRA_STREAM_RETRY_ATTEMPTS = 2             # stream attempt budget for 429/503; 1 disables the retry
