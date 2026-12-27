@@ -30,7 +30,7 @@ $script:LastAnswer = ''
 $script:LastError = ''
 $script:LastFailureKind = ''
 # Bumped whenever behaviour changes, so a run against a stale checkout is obvious.
-$script:GemmaBuildTag = 'r2026-12-27.9'
+$script:GemmaBuildTag = 'r2026-12-27.10'
 $script:LastToolRounds = 0
 $script:LastStarted = Get-Date
 $script:LastExitCode = 0

@@ -993,7 +993,7 @@ public static class GemmaNativeWindowsDpi {
         # transcript breaks instead of letting the provider reject it later.
         if ([bool]$MIRA_DEBUG_HISTORY) {
             try {
-                $historyProblems = @(Assert-GemmaHistory -History $Contents)
+                $historyProblems = @(Assert-GemmaHistory -History $Contents -AtRequest)
                 if ($historyProblems.Count -gt 0) {
                     Write-Host ("[history] {0} invariant violation(s) before this request:" -f $historyProblems.Count) -ForegroundColor Yellow
                     foreach ($hp in ($historyProblems | Select-Object -First 8)) { Write-Host ('  - ' + [string]$hp) -ForegroundColor DarkYellow }
@@ -1067,8 +1067,10 @@ public static class GemmaNativeWindowsDpi {
         # conversion, JSON depth) has already happened. Describe it and stop.
         if ($script:DryRunRequested) {
             $dryTurns = @($Contents).Count
+            # Count what the model is offered, not the transport's wrapper array:
+            # the OpenAI-shaped payload nests every declaration under one entry.
             $dryTools = 0
-            try { if ($null -ne $payloadObj.tools) { $dryTools = @($payloadObj.tools).Count } } catch { }
+            try { $dryTools = [int]$script:GemmaToolSpec.Count } catch { $dryTools = 0 }
             $dryImages = 0
             try {
                 foreach ($dt in @($Contents)) {
@@ -1085,7 +1087,7 @@ public static class GemmaNativeWindowsDpi {
             $dryUrl = [string]$url
             Write-Host ("  endpoint : {0}" -f ($dryUrl -replace '([?&]key=)[^&]*', '$1<redacted>')) -ForegroundColor Gray
             $dryProblems = @()
-            try { $dryProblems = @(Assert-GemmaHistory -History $Contents) } catch { }
+            try { $dryProblems = @(Assert-GemmaHistory -History $Contents -AtRequest) } catch { }
             if ($dryProblems.Count -gt 0) {
                 Write-Host ("  transcript: {0} invariant violation(s)" -f $dryProblems.Count) -ForegroundColor Yellow
                 foreach ($dp2 in ($dryProblems | Select-Object -First 5)) { Write-Host ('    - ' + [string]$dp2) -ForegroundColor DarkYellow }

@@ -150,7 +150,7 @@ function Invoke-GemmaEditFileTool {
 # these are the invariants it is supposed to hold. Checking them beats guessing
 # when a turn goes incoherent: a violation names the turn index and the rule.
 function Assert-GemmaHistory {
-    param($History)
+    param($History, [switch]$AtRequest)
     $problems = New-Object System.Collections.Generic.List[string]
     $turns = @($History)
     if ($turns.Count -eq 0) { return @() }
@@ -206,10 +206,12 @@ function Assert-GemmaHistory {
     }
 
     if ([string]$turns[0].role -ne 'user') { [void]$problems.Add('the transcript does not start with a user turn') }
+    # At request time the transcript is *supposed* to end with the newest user
+    # message, so the trailing-turn rule only means something for a stored transcript.
     # A user turn made of functionResponse parts is a legitimate pending request
     # (the tool loop appends results and then asks again), so it is not a violation.
     $lastRole = [string]$turns[$turns.Count - 1].role
-    if ($lastRole -ne 'model') {
+    if (-not $AtRequest -and $lastRole -ne 'model') {
         $lastHasResponses = $false
         foreach ($lp in @($turns[$turns.Count - 1].parts)) {
             if ($null -ne $lp -and $null -ne $lp.functionResponse) { $lastHasResponses = $true; break }

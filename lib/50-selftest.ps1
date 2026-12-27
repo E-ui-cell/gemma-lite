@@ -77,6 +77,17 @@ function Invoke-GemmaSelfTest {
         )
         $parallelProblems = @(Assert-GemmaHistory -History $parallel)
         Test-One -Name 'Assert-GemmaHistory accepts two parallel calls' -Ok ($parallelProblems.Count -eq 0) -Detail ($parallelProblems -join ' | ')
+
+        # A transcript snapshot taken just before a request ends with the new user
+        # message; that must not be reported as a violation at request time.
+        $atRequest = @(
+            @{ role = 'user'; parts = @(@{ text = 'first' }) },
+            @{ role = 'model'; parts = @(@{ text = 'answer' }) },
+            @{ role = 'user'; parts = @(@{ text = 'follow up' }) }
+        )
+        $storedProblems = @(Assert-GemmaHistory -History $atRequest)
+        $requestProblems = @(Assert-GemmaHistory -History $atRequest -AtRequest)
+        Test-One -Name 'Assert-GemmaHistory flags a trailing user turn only when stored' -Ok ($storedProblems.Count -ge 1 -and $requestProblems.Count -eq 0) -Detail ('stored ' + $storedProblems.Count + ', request ' + $requestProblems.Count)
     } catch {
         Test-One -Name 'Assert-GemmaHistory runs' -Ok $false -Detail $_.Exception.Message
     }
