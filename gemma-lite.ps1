@@ -426,7 +426,9 @@ function ConvertTo-GemmaNvidiaPayload {
                 } elseif ($pendingCallIds.Count -gt 0 -and $pendingCallIds.Contains($responseCallId)) {
                     # Explicit id that we also tracked: keep the queue in sync so the
                     # next id-less response still pairs with the right call.
-                    $pendingCallIds.Remove($responseCallId)
+                    # [void] matters: Remove() returns a bool that would otherwise
+                    # leak into this function's output stream alongside the payload.
+                    [void]$pendingCallIds.Remove($responseCallId)
                 }
                 if ([string]::IsNullOrWhiteSpace($responseCallId)) {
                     # Nothing to pair with: keep a non-empty id so the message is at
@@ -455,6 +457,9 @@ function ConvertTo-GemmaNvidiaPayload {
             elseif ($userContent -or $toolResponses.Count -eq 0) {
                 [void]$messages.Add(@{ role = 'user'; content = $userContent })
             }
+            # Every response for that assistant turn has been emitted; ids left
+            # over are stale and must not pair with a later id-less response.
+            if ($pendingCallIds.Count -gt 0) { $pendingCallIds.Clear() }
         }
     }
 
@@ -1700,20 +1705,19 @@ function Invoke-GemmaPowerShellTool {
     $previousProgressPreference = $ProgressPreference
     $previousInformationPreference = $InformationPreference
     $previousApprovedToolState = $script:InApprovedPowerShellTool
+    # $LASTEXITCODE is only set by native commands, so a stale value from an
+    # earlier tool call would make the model chase a failure that never happened.
+    # Reset it for the run and restore it in finally, even when the command throws.
+    $previousExitCode = $global:LASTEXITCODE
+    $global:LASTEXITCODE = $null
     try {
         $script:InApprovedPowerShellTool = $true
         $ProgressPreference = 'SilentlyContinue'
         $InformationPreference = 'SilentlyContinue'
-        # $LASTEXITCODE is only set by native commands, so a stale value from an
-        # earlier tool call would make the model chase a failure that never
-        # happened. Reset it for the run and put it back afterwards.
-        $previousExitCode = $global:LASTEXITCODE
-        $global:LASTEXITCODE = $null
         $commandWatch = [Diagnostics.Stopwatch]::StartNew()
         $output = Invoke-Expression $Command *>&1 | Out-String -Width $MIRA_POWERSHELL_OUTPUT_WIDTH
         $commandWatch.Stop()
         $commandExitCode = $global:LASTEXITCODE
-        $global:LASTEXITCODE = $previousExitCode
         if ($null -eq $output) { $output = '' }
 
         # Exit status and duration belong in the transcript: without them the
@@ -1760,6 +1764,7 @@ function Invoke-GemmaPowerShellTool {
         $ProgressPreference = $previousProgressPreference
         $InformationPreference = $previousInformationPreference
         $script:InApprovedPowerShellTool = $previousApprovedToolState
+        $global:LASTEXITCODE = $previousExitCode
     }
 }
 
