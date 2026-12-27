@@ -68,7 +68,16 @@ function Get-GemmaBootReport {
             try { $moduleKb = [int]$script:GemmaModuleKb[$_.Key] } catch { }
             if ($moduleKb -gt 0) { '{0} {1}ms/{2}KB' -f $moduleName, [int]$_.Value, $moduleKb } else { '{0} {1}ms' -f $moduleName, [int]$_.Value }
         })
-        if ($slowest.Count -gt 0) { [void]$lines.Add(('{0}  slowest: {1}{2}' -f $Prefix, ($slowest -join ', '), $close)) }
+        if ([bool]$All) {
+            # 90-main is still executing when this prints, so its own entry cannot be in the table
+            # yet. Add the remainder as its line, otherwise the biggest file is missing from the
+            # profile and the numbers do not add up to the total.
+            $restMs = [Math]::Max(0, $scriptMs - $inModules)
+            $slowest = @($slowest) + @(('90-main (body so far) {0}ms' -f $restMs))
+            [void]$lines.Add(('{0}  module: {1}{2}' -f $Prefix, ($slowest -join ' | '), $close))
+        } elseif ($slowest.Count -gt 0) {
+            [void]$lines.Add(('{0}  slowest: {1}{2}' -f $Prefix, ($slowest -join ', '), $close))
+        }
     } catch { }
     return @($lines)
 }

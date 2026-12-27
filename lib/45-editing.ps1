@@ -378,7 +378,9 @@ function Repair-GemmaMessages {
     return $repaired
 }
 # Short interactive entry points: -p asks Mira; -e generates a command without running it.
-if (-not $script:OneShot) {
+# -BootOnly exists to be sampled several times; a banner and a screen clear in the middle of that
+# only make the readings harder to compare.
+if (-not $script:OneShot -and -not $script:BootOnlyRequested) {
     try { Clear-Host } catch {}
     # The full list lives behind .help now; the first screen names what people reach
     # for first and says where the rest is.
