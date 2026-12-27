@@ -1,0 +1,169 @@
+#Requires -Version 5.1
+<#
+    Contract tests for gemma-lite.ps1 (ENG-J1).
+
+    No Pester, no network, no API key: every check reads the script as text and
+    asserts a structural invariant. That covers exactly the class of bug that has
+    actually bitten this file - a tool declared in one place and handled in
+    another, a command in the table with no handler, a 5.1-incompatible
+    construct, an unbalanced brace, a knob that is defined and never read.
+
+    Run it on Windows PowerShell 5.1:
+        powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\Invoke-GemmaContractTests.ps1
+
+    Exit code 0 = all checks passed, 1 = at least one failure.
+#>
+param(
+    [string]$Path = (Join-Path (Split-Path -Parent $PSScriptRoot) 'gemma-lite.ps1')
+)
+
+$script:Failures = 0
+$script:Checks = 0
+
+function Check {
+    param([string]$Name, [bool]$Ok, [string]$Detail = '')
+    $script:Checks++
+    if ($Ok) {
+        Write-Host ("  PASS  " + $Name) -ForegroundColor Green
+    } else {
+        $script:Failures++
+        Write-Host ("  FAIL  " + $Name) -ForegroundColor Red
+        if ($Detail) { Write-Host ("        " + $Detail) -ForegroundColor DarkRed }
+    }
+}
+
+if (-not (Test-Path -LiteralPath $Path)) {
+    Write-Host ("Cannot find " + $Path) -ForegroundColor Red
+    exit 1
+}
+$text = [IO.File]::ReadAllText($Path)
+$lines = $text -split "`r?`n"
+
+Write-Host ""
+Write-Host ("gemma-lite contract tests  -  " + $Path) -ForegroundColor Cyan
+Write-Host ("lines: " + $lines.Count) -ForegroundColor DarkGray
+Write-Host ""
+
+# ---------------------------------------------------------------- 1. tool registry vs declarations vs dispatch
+$registryNames = @([regex]::Matches($text, "(?m)^\s{4}([a-z_]+)\s*=\s*@\{\s*Kind\s*=\s*'(read|write|net|screen|exec)'") | ForEach-Object { $_.Groups[1].Value })
+$declaredNames = @([regex]::Matches($text, '(?m)^\s+name = "([a-z_]+)"') | ForEach-Object { $_.Groups[1].Value })
+$kinds = @([regex]::Matches($text, "(?m)^\s{4}[a-z_]+\s*=\s*@\{\s*Kind\s*=\s*'(read|write|net|screen|exec)'") | ForEach-Object { $_.Groups[1].Value })
+
+Check -Name "tool registry is not empty" -Ok ($registryNames.Count -gt 0) -Detail "no registry entries matched"
+Check -Name "every registry tool is declared to the model" -Ok (@($registryNames | Where-Object { $declaredNames -notcontains $_ }).Count -eq 0) -Detail ("missing declarations: " + (@($registryNames | Where-Object { $declaredNames -notcontains $_ }) -join ', '))
+Check -Name "every declared tool exists in the registry" -Ok (@($declaredNames | Where-Object { $registryNames -notcontains $_ }).Count -eq 0) -Detail ("undeclared in registry: " + (@($declaredNames | Where-Object { $registryNames -notcontains $_ }) -join ', '))
+Check -Name "no duplicate registry names" -Ok (($registryNames | Sort-Object -Unique).Count -eq $registryNames.Count)
+
+$noDispatch = @($registryNames | Where-Object { $text -notmatch ('"' + [regex]::Escape($_) + '"\s*\{') })
+Check -Name "every registry tool has a dispatch case" -Ok ($noDispatch.Count -eq 0) -Detail ("no dispatch: " + ($noDispatch -join ', '))
+
+$kindsAllowed = @('read', 'write', 'net', 'screen', 'exec')
+$badKinds = @($kinds | Where-Object { $kindsAllowed -notcontains $_ })
+Check -Name "tool kinds are from the known set" -Ok ($badKinds.Count -eq 0) -Detail ("bad kinds: " + ($badKinds -join ', '))
+
+# ---------------------------------------------------------------- 2. invocation surface
+$cmdsStart = $text.IndexOf('$script:GemCommands = @(')
+$cmds = @()
+if ($cmdsStart -ge 0) {
+    $cmdsBlock = $text.Substring($cmdsStart)
+    $closeIdx = $cmdsBlock.IndexOf(')')
+    if ($closeIdx -gt 0) { $cmdsBlock = $cmdsBlock.Substring(0, $closeIdx) }
+    $cmds = @([regex]::Matches($cmdsBlock, "'(\.[a-z]+)'") | ForEach-Object { $_.Groups[1].Value })
+}
+Check -Name "command table parsed" -Ok ($cmds.Count -gt 5) -Detail ("found " + $cmds.Count + " commands")
+# Handlers are matched by -eq, -match or StartsWith, so the test is simply that each
+# command is mentioned somewhere other than the table that lists it.
+$tableEnd = $cmdsStart
+if ($cmdsStart -ge 0) {
+    $probe = $text.Substring($cmdsStart)
+    $closeRel = $probe.IndexOf("')")
+    if ($closeRel -gt 0) { $tableEnd = $cmdsStart + $closeRel }
+}
+$withoutTable = ''
+if ($tableEnd -gt 0) { $withoutTable = $text.Remove($cmdsStart, $tableEnd - $cmdsStart) }
+$noHandler = @()
+foreach ($c in $cmds) {
+    if (-not $withoutTable.Contains($c)) { $noHandler += $c }
+}
+Check -Name "every listed command has a handler" -Ok ($noHandler.Count -eq 0) -Detail ("listed but never handled: " + ($noHandler -join ', '))
+
+# ---------------------------------------------------------------- 3. PowerShell 5.1 compatibility
+Check -Name "no ternary operator (5.1 has none)" -Ok ($text -notmatch '(?m)^[^#\r\n]*\?\s*[^=\r\n]*\s:\s') -Detail "a '? :' expression appears in code"
+# ?? is legal C# but not PowerShell 5.1; the embedded Add-Type helper uses it, so only
+# look for it next to a PowerShell variable.
+Check -Name "no null-coalescing operator" -Ok ($text -notmatch '(?m)^[^#\r\n]*\$[A-Za-z_][A-Za-z0-9_]*\s*\?\?')
+Check -Name "no -Parallel" -Ok ($text -notmatch '(?m)^[^#\r\n]*-Parallel')
+Check -Name "no HttpClient" -Ok ($text -notmatch '(?m)^[^#\r\n]*(HttpClient|System\.Net\.Http\.)')
+Check -Name "no ??= assignment" -Ok ($text -notmatch '\?\?=')
+
+# ---------------------------------------------------------------- 4. Invoke-Expression only in the inproc escape hatch
+$exprLines = @()
+for ($i = 0; $i -lt $lines.Count; $i++) {
+    if ($lines[$i] -match 'Invoke-Expression\s+\$' -and $lines[$i] -notmatch '^\s*#') { $exprLines += ($i + 1) }
+}
+$inprocLine = 0
+for ($i = 0; $i -lt $lines.Count; $i++) {
+    if ($lines[$i] -match 'MIRA_TOOL_ISOLATION' -and $lines[$i] -match "inproc") { $inprocLine = ($i + 1); break }
+}
+$outside = @()
+foreach ($ln in $exprLines) {
+    # inside the isolation function is fine; 60 lines of slack either side of the check
+    if ($inprocLine -eq 0 -or [Math]::Abs($ln - $inprocLine) -gt 60) { $outside += $ln }
+}
+Check -Name "Invoke-Expression stays inside the inproc path" -Ok ($outside.Count -eq 0) -Detail ("lines: " + ($outside -join ', '))
+
+# ---------------------------------------------------------------- 5. knobs are real
+$knobDefs = @([regex]::Matches($text, '(?m)^\$MIRA_([A-Z0-9_]+)\s*=') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
+Check -Name "knobs are defined" -Ok ($knobDefs.Count -ge 10) -Detail ("found " + $knobDefs.Count)
+$unused = @()
+foreach ($k in $knobDefs) {
+    $uses = ([regex]::Matches($text, [regex]::Escape('$MIRA_' + $k))).Count
+    if ($uses -lt 2) { $unused += $k }
+}
+Check -Name "every knob is read somewhere" -Ok ($unused.Count -eq 0) -Detail ("defined but never used: " + ($unused -join ', '))
+
+# ---------------------------------------------------------------- 6. the script parses
+$parseTokens = $null
+$parseErrors = $null
+try {
+    $resolved = (Resolve-Path -LiteralPath $Path).Path
+    [void][System.Management.Automation.Language.Parser]::ParseFile($resolved, [ref]$parseTokens, [ref]$parseErrors)
+} catch {
+    $parseErrors = @($_)
+}
+$parseDetail = ''
+if ($parseErrors -and @($parseErrors).Count -gt 0) {
+    $parseDetail = (@($parseErrors) | Select-Object -First 3 | ForEach-Object { "line " + $_.Extent.StartLineNumber + ": " + $_.Message }) -join ' | '
+}
+Check -Name "script parses without syntax errors" -Ok (-not $parseErrors -or @($parseErrors).Count -eq 0) -Detail $parseDetail
+if ($parseTokens) {
+    $fnNames = @($parseTokens | Where-Object { $_.Kind -eq 'Function' } | ForEach-Object { $_.Name })
+    Check -Name "expected functions are defined" -Ok ($fnNames -contains 'Invoke-GemmaContextCompaction' -and $fnNames -contains 'Save-GemmaSession' -and $fnNames -contains 'Invoke-GemmaRunCommandsTool') -Detail ("no function tokens: " + $fnNames.Count)
+}
+
+# ---------------------------------------------------------------- 7. transport budgets stay conservative
+$checks = @(
+    @{ Name = 'response timeout knob exists'; Pattern = '\$MIRA_HTTP_RESPONSE_TIMEOUT_SEC\s*=\s*(\d+)' },
+    @{ Name = 'idle timeout knob exists'; Pattern = '\$MIRA_HTTP_IDLE_TIMEOUT_SEC\s*=\s*(\d+)' },
+    @{ Name = 'read/write timeout knob exists'; Pattern = '\$MIRA_HTTP_READ_WRITE_TIMEOUT_SEC\s*=\s*(\d+)' },
+    @{ Name = 'compaction keep-tokens knob exists'; Pattern = '\$MIRA_COMPACTION_KEEP_TOKENS\s*=\s*(\d+)' },
+    @{ Name = 'tool repeat limit knob exists'; Pattern = '\$MIRA_TOOL_REPEAT_LIMIT\s*=\s*(\d+)' }
+)
+foreach ($c in $checks) {
+    $m = [regex]::Match($text, $c.Pattern)
+    Check -Name $c.Name -Ok ($m.Success -and [int]$m.Groups[1].Value -gt 0) -Detail "missing or zero"
+}
+Check -Name "stream timeout is named in its error" -Ok ($text -match 'Stream timeout:') -Detail "the user cannot tell which budget fired"
+
+# ---------------------------------------------------------------- 8. the loop cannot die on one bad tool
+Check -Name "tool dispatch is wrapped in try/catch" -Ok ($text -match '(?m)catch\s*\{[^}]*tool') -Detail "a throwing handler would end the session"
+Check -Name "Ctrl+C during a tool maps to GEMMA_CANCEL_REQUEST" -Ok ($text -match 'GEMMA_CANCEL_REQUEST')
+
+# ---------------------------------------------------------------- summary
+Write-Host ""
+if ($script:Failures -eq 0) {
+    Write-Host ("OK  " + $script:Checks + " checks passed") -ForegroundColor Green
+    exit 0
+}
+Write-Host ("FAILED  " + $script:Failures + " of " + $script:Checks + " checks") -ForegroundColor Red
+exit 1

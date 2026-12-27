@@ -214,7 +214,7 @@ try {
 }
 
 $MIRA_CONSOLE_TITLE = 'GEMMA CLI'
-function Update-GemmaWindowTitle { try { $Host.UI.RawUI.WindowTitle = "GEMMA LITE  $((Get-Location).Path)" } catch {} }
+function Update-GemmaWindowTitle { try { $Host.UI.RawUI.WindowTitle = "$([string]$MIRA_CONSOLE_TITLE)  $((Get-Location).Path)" } catch {} }
 Update-GemmaWindowTitle
 
 $API_KEY = $env:GEMINI_API
@@ -4882,8 +4882,25 @@ while ($true) {
         $commandToRun = $trimmedInput.Substring(1).Trim()
         Write-Host "`n[Executing local command: $commandToRun]" -ForegroundColor DarkYellow
         try {
-            $cmdOutput = Invoke-Expression $commandToRun 2>&1 | Out-String
+            $localTimeout = [int]$MIRA_TOOL_TIMEOUT_SEC
+            if ($localTimeout -le 0) { $localTimeout = 300 }
+            $localResult = Invoke-GemmaToolProcess -Command $commandToRun -TimeoutSeconds $localTimeout
+            $cmdOutput = [string]$localResult.output
+            if ([bool]$localResult.timed_out) { $cmdOutput += [Environment]::NewLine + "[killed after $($localTimeout)s - raise `$MIRA_TOOL_TIMEOUT_SEC if this was legitimate]" }
+            if ([bool]$localResult.cancelled) { $cmdOutput += [Environment]::NewLine + '[cancelled by Ctrl+C]' }
+            if ([string]::IsNullOrWhiteSpace($cmdOutput)) { $cmdOutput = '(no output)' }
+            $cmdCap = [int]$MIRA_MAX_COMMAND_OUTPUT_CHARS
+            if ($cmdCap -gt 0 -and $cmdOutput.Length -gt $cmdCap) {
+                $headLen = [int][Math]::Floor($cmdCap * 0.6)
+                $tailLen = $cmdCap - $headLen
+                $cmdOutput = $cmdOutput.Substring(0, $headLen) + [Environment]::NewLine + "[... $($cmdOutput.Length - $cmdCap) char(s) hidden; `$MIRA_MAX_COMMAND_OUTPUT_CHARS ...]" + [Environment]::NewLine + $cmdOutput.Substring($cmdOutput.Length - $tailLen)
+            }
             Write-Host $cmdOutput -ForegroundColor Gray
+            # `! cd somewhere` still moves the session, exactly like the old in-process path.
+            $localCwd = [string]$localResult.final_cwd
+            if (-not [string]::IsNullOrWhiteSpace($localCwd) -and $localCwd -ne (Get-Location).ProviderPath) {
+                try { if (Test-Path -LiteralPath $localCwd -PathType Container) { Set-Location -LiteralPath $localCwd } } catch { }
+            }
             # Command output is shown locally only; nothing is sent to the model.
             $userParts = @( @{ text = "Executed PowerShell Command: $commandToRun (output shown locally, not sent to the model)" } )
         } catch {
