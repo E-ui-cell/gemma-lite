@@ -275,6 +275,9 @@ while ($true) {
             Write-Host ("  history checks : {0}  (`$MIRA_DEBUG_HISTORY, transcript invariants per request)" -f $(if ([bool]$MIRA_DEBUG_HISTORY) { 'on' } else { 'off' })) -ForegroundColor Gray
             Write-Host ("  tool transcript: {0}  (`$MIRA_TOOL_VERBOSE)" -f [string]$MIRA_TOOL_VERBOSE) -ForegroundColor Gray
             Write-Host ("  injection scan : {0}  (`$MIRA_INJECTION_WARN)" -f $(if ([bool]$MIRA_INJECTION_WARN) { 'on' } else { 'off' })) -ForegroundColor Gray
+            # Start-up cost is a product feature here (Win7, PS 5.1, cold disk): show it so a
+            # dependency or a module that fattens the boot is visible.
+            Write-Host ("  boot           : {0} ms total, {1} ms parsing {2} module(s)" -f [int]$script:GemmaBootMs, [int]$script:GemmaLibLoadMs, @($script:GemmaLibModules).Count) -ForegroundColor Gray
             continue
         }
         switch ($debugArg) {

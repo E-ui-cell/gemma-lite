@@ -27,6 +27,10 @@ $script:SelfTestRequested = [bool]$SelfTest
 $script:CliModel = [string]$Model
 $script:CliProvider = [string]$Provider
 $script:DryRunRequested = [bool]$DryRun
+# Start-up is a product feature on the target platform: a Win7 box with a spinning disk and
+# PowerShell 5.1 pays for every file it parses. Measure it from the first line, so the cost of
+# anything added later is visible instead of inferred.
+$script:GemmaBootWatch = [Diagnostics.Stopwatch]::StartNew()
 $script:GemmaRoot = $PSScriptRoot
 if ([string]::IsNullOrWhiteSpace([string]$script:GemmaRoot)) { $script:GemmaRoot = (Get-Location).ProviderPath }
 $script:GemmaLibModules = @(
@@ -50,6 +54,8 @@ foreach ($script:GemmaLibModule in $script:GemmaLibModules) {
     }
     . $script:GemmaLibPath
 }
+$script:GemmaLibLoadMs = [int]$script:GemmaBootWatch.Elapsed.TotalMilliseconds
+
 
 # -SelfTest: everything is loaded, run the behavioural checks instead of the loop.
 if ($script:SelfTestRequested) {
