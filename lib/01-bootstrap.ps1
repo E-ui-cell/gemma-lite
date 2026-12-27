@@ -30,7 +30,7 @@ $script:LastAnswer = ''
 $script:LastError = ''
 $script:LastFailureKind = ''
 # Bumped whenever behaviour changes, so a run against a stale checkout is obvious.
-$script:GemmaBuildTag = 'r2026-12-27.26'
+$script:GemmaBuildTag = 'r2026-12-27.27'
 $script:LastToolRounds = 0
 $script:LastStarted = Get-Date
 $script:LastExitCode = 0
@@ -244,11 +244,33 @@ function ConvertFrom-GemmaEnvValue {
     return $Raw
 }
 
+function Get-GemmaNearestKnob {
+    # 'MIRA_TOOL_TIMEOUT_SC' is a typo; 'MIRA_API' is not a setting at all. Telling those two
+    # apart is the difference between a warning that helps and one that nags on every start.
+    param([string]$Name)
+    if ([string]::IsNullOrWhiteSpace($Name)) { return '' }
+    $best = ''
+    $bestLen = 0
+    foreach ($knobVar in @(Get-Variable -Name 'MIRA_*' -Scope Script -ErrorAction SilentlyContinue)) {
+        $knob = [string]$knobVar.Name
+        if ($knob -eq $Name) { continue }
+        $limit = [Math]::Min($knob.Length, $Name.Length)
+        $shared = 0
+        while ($shared -lt $limit -and $knob[$shared] -eq $Name[$shared]) { $shared++ }
+        if ($shared -gt $bestLen) { $bestLen = $shared; $best = $knob }
+    }
+    # Short of a real edit-distance: a shared prefix of at least 8 characters and most of the
+    # name is confident enough to suggest, and quiet enough not to guess.
+    if ($bestLen -ge 8 -and $bestLen -ge [int]($Name.Length * 0.6)) { return $best }
+    return ''
+}
+
 # Environment overrides, applied after the config file so a one-off `set MIRA_X=...` in the
 # console beats the saved default. On Windows that is the obvious way to try a setting without
 # editing JSON, and before this it silently did nothing. Only names that already exist as knobs
 # are applied: a typo becomes a warning, never a variable nothing reads.
 $envAppliedKnobs = 0
+$envAppliedNames = New-Object System.Collections.Generic.List[string]
 $envUnknownKnobs = New-Object System.Collections.Generic.List[string]
 try {
     foreach ($envKnob in (Get-ChildItem Env: | Where-Object { $_.Name -match '^MIRA_[A-Z0-9_]+$' })) {
@@ -258,11 +280,28 @@ try {
         $envCurrent = $envExisting.Value
         $envTyped = ConvertFrom-GemmaEnvValue -Raw $envRaw -Current $envCurrent
         if ($null -eq $envTyped) { [void]$envUnknownKnobs.Add([string]$envKnob.Name + ' (bad value)'); continue }
-        try { Set-Variable -Name $envKnob.Name -Value $envTyped -Scope Script -Force; $envAppliedKnobs++ } catch { }
+        try {
+            Set-Variable -Name $envKnob.Name -Value $envTyped -Scope Script -Force
+            $envAppliedKnobs++
+            [void]$envAppliedNames.Add([string]$envKnob.Name)
+        } catch { }
     }
 } catch { }
 if ($envAppliedKnobs -gt 0 -or $envUnknownKnobs.Count -gt 0) {
-    Write-Host ("[Env] {0} setting(s) applied{1}" -f $envAppliedKnobs, $(if ($envUnknownKnobs.Count -gt 0) { '; ignored unknown: ' + ($envUnknownKnobs -join ', ') } else { '' })) -ForegroundColor DarkGray
+    # Name every applied knob (so an accidental one is visible) and separate a typo from a
+    # leftover: only the typo gets a suggestion.
+    $envParts = New-Object System.Collections.Generic.List[string]
+    if ($envAppliedKnobs -gt 0) { [void]$envParts.Add(('{0} applied: {1}' -f $envAppliedKnobs, ($envAppliedNames -join ', '))) }
+    if ($envUnknownKnobs.Count -gt 0) {
+        $unknownTexts = New-Object System.Collections.Generic.List[string]
+        foreach ($unknownKnob in $envUnknownKnobs) {
+            $nearest = Get-GemmaNearestKnob -Name ([string]$unknownKnob)
+            if ($nearest) { [void]$unknownTexts.Add(('{0} (did you mean {1}?)' -f $unknownKnob, $nearest)) }
+            else { [void]$unknownTexts.Add(('{0} (not a setting this build knows)' -f $unknownKnob)) }
+        }
+        [void]$envParts.Add('ignored: ' + ($unknownTexts -join ', '))
+    }
+    Write-Host ('[Env] ' + ($envParts -join '; ')) -ForegroundColor DarkGray
 }
 
 $MIRA_CONSOLE_TITLE = 'GEMMA CLI'

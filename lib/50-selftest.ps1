@@ -259,6 +259,9 @@ function Invoke-GemmaSelfTest {
         Test-One -Name 'env: 300 stays an int' -Ok ((ConvertFrom-GemmaEnvValue -Raw '300' -Current 5) -eq 300)
         Test-One -Name 'env: non-numeric is refused, not zeroed' -Ok ($null -eq (ConvertFrom-GemmaEnvValue -Raw 'abc' -Current 5))
         Test-One -Name 'env: strings pass through' -Ok ((ConvertFrom-GemmaEnvValue -Raw 'C:\log.txt' -Current 'x') -eq 'C:\log.txt')
+        # A typo gets a suggestion; a leftover that resembles nothing stays quiet.
+        Test-One -Name 'env: a near-miss suggests the real knob' -Ok ((Get-GemmaNearestKnob -Name 'MIRA_TOOL_TIMEOUT_SC') -eq 'MIRA_TOOL_TIMEOUT_SEC')
+        Test-One -Name 'env: an unrelated leftover gets no suggestion' -Ok ([string]::IsNullOrWhiteSpace((Get-GemmaNearestKnob -Name 'MIRA_API')))
     } catch {
         Test-One -Name 'env override conversion runs' -Ok $false -Detail $_.Exception.Message
     }
