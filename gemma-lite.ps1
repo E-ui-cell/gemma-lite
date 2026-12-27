@@ -101,6 +101,15 @@ $MIRA_CONTEXT_TOKEN_BUDGET = 250000         # Approx prompt-token budget; auto-c
 $MIRA_MAX_HISTORY = 500                     # Interactive input history cap (Up/Down recall)
 $MIRA_POWERSHELL_OUTPUT_WIDTH = 240
 $MIRA_SPINNER_INTERVAL_MS = 150
+
+# HTTP budgets, in seconds. 0 means "no limit" for that budget.
+# The old code hard-coded 600 s as the socket timeout, which killed thinking
+# models that stay silent while they reason. These defaults are deliberately
+# generous; Ctrl+C still cancels a request immediately.
+$MIRA_HTTP_RESPONSE_TIMEOUT_SEC  = 1800   # connect + response headers, and the first stream line
+$MIRA_HTTP_IDLE_TIMEOUT_SEC      = 1800   # silence allowed between stream lines after the first one
+$MIRA_HTTP_BLOCKING_TIMEOUT_SEC  = 1800   # Invoke-RestMethod -TimeoutSec for non-streaming calls
+$MIRA_HTTP_READ_WRITE_TIMEOUT_SEC = 3600  # socket-level read/write; keep it ABOVE the idle budget so the stream watchdog reports the reason first
 $MIRA_CONSOLE_TITLE = 'GEMMA CLI'
 function Update-GemmaWindowTitle { try { $Host.UI.RawUI.WindowTitle = "GEMMA LITE  $((Get-Location).Path)" } catch {} }
 Update-GemmaWindowTitle
@@ -206,7 +215,7 @@ function Get-GeminiModels {
     do {
         $uri = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=100"
         if (-not [string]::IsNullOrWhiteSpace($pageToken)) { $uri += "&pageToken=$([uri]::EscapeDataString($pageToken))" }
-        $page = Invoke-RestMethod -Uri $uri -Method Get -Headers @{ "x-goog-api-key" = $API_KEY } -ErrorAction Stop
+        $page = Invoke-RestMethod -Uri $uri -Method Get -Headers @{ "x-goog-api-key" = $API_KEY } -TimeoutSec ([int]$MIRA_HTTP_BLOCKING_TIMEOUT_SEC) -ErrorAction Stop
         foreach ($item in @($page.models)) {
             if ($null -ne $item -and @($item.supportedGenerationMethods) -contains "generateContent") { [void]$allModels.Add($item) }
         }
@@ -460,6 +469,31 @@ function Test-GemmaSseFallbackEligible {
     return $true
 }
 
+# ==============================================================================
+# REQUEST CANCELLATION AND STREAM LINE CLEANUP
+# Polled from the streaming and blocking wait loops while a request is in
+# flight. Ctrl+C sets nothing global: it aborts the socket and throws the
+# sentinel below, which the request loop turns into a clean "cancelled" turn.
+# ==============================================================================
+$script:GemmaCanReadKeys = $false
+
+function Test-GemmaCancelKey {
+    if (-not $script:GemmaCanReadKeys) { return $false }
+    try {
+        if (-not [Console]::KeyAvailable) { return $false }
+        $key = [Console]::ReadKey($true)
+        return ($key.Key -eq [ConsoleKey]::C -and (($key.Modifiers -band [ConsoleModifiers]::Control) -ne 0))
+    } catch { return $false }
+}
+
+function Clear-GemmaStreamLine {
+    try {
+        $width = [Math]::Max(1, [Console]::WindowWidth - 1)
+        [Console]::Write(([string][char]13) + (' ' * $width) + [string][char]13)
+        [Console]::ResetColor()
+    } catch { }
+}
+
 function Invoke-GemmaSseStream {
     param(
         [Parameter(Mandatory = $true)][string]$Url,
@@ -478,8 +512,17 @@ function Invoke-GemmaSseStream {
     $request.Method = "POST"
     $request.ContentType = "application/json; charset=utf-8"
     $request.Accept = "text/event-stream"
-    $request.Timeout = 600000
-    $request.ReadWriteTimeout = 600000
+    # Configurable budgets; the old fixed 600 s cap is what killed silent
+    # thinking models. 0 (or less) means no limit.
+    if ($MIRA_HTTP_RESPONSE_TIMEOUT_SEC -gt 0) {
+        $request.Timeout = [int]($MIRA_HTTP_RESPONSE_TIMEOUT_SEC * 1000)
+    } else {
+        $request.Timeout = [System.Threading.Timeout]::Infinite
+    }
+    if ($MIRA_HTTP_READ_WRITE_TIMEOUT_SEC -gt 0) {
+        $request.ReadWriteTimeout = [int]($MIRA_HTTP_READ_WRITE_TIMEOUT_SEC * 1000)
+    }
+    $request.KeepAlive = $true
     foreach ($key in $Headers.Keys) {
         try { $request.Headers.Add([string]$key, [string]$Headers[$key]) } catch { }
     }
@@ -523,6 +566,7 @@ function Invoke-GemmaSseStream {
         $responseStream = $response.GetResponseStream()
         $reader = New-Object System.IO.StreamReader($responseStream, [System.Text.Encoding]::UTF8)
         $streamSpinnerTask = $reader.ReadLineAsync()
+        $streamLineWatch = [Diagnostics.Stopwatch]::StartNew()
         $streamSpinnerFrames = @('.  ', '.. ', '...', '   ')
         $streamSpinnerIdx = 0
         $streamSpinnerSw = [Diagnostics.Stopwatch]::StartNew()
@@ -530,14 +574,36 @@ function Invoke-GemmaSseStream {
         $streamGotLine = $false
         while ($true) {
             while (-not $streamSpinnerTask.IsCompleted) {
-                if (-not $streamGotLine -and -not $streamSpinnerActive) {
-                    try { [Console]::ForegroundColor = 'DarkGray'; [Console]::Write(("`r" + $streamSpinnerFrames[$streamSpinnerIdx % 4] + '  ' + [math]::Round($streamSpinnerSw.Elapsed.TotalSeconds,1) + 's ')) } catch { }
+                # Budget per line: the first line may take as long as the model
+                # needs to start answering; later gaps are idle-silence.
+                $lineBudgetSec = if ($streamGotLine) { [int]$MIRA_HTTP_IDLE_TIMEOUT_SEC } else { [int]$MIRA_HTTP_RESPONSE_TIMEOUT_SEC }
+                if ($lineBudgetSec -gt 0 -and $streamLineWatch.Elapsed.TotalSeconds -gt $lineBudgetSec) {
+                    try { $request.Abort() } catch { }
+                    if ($streamSpinnerActive) { Clear-GemmaStreamLine }
+                    $budgetPhase = if ($streamGotLine) { 'the stream stayed silent for' } else { 'no response arrived within' }
+                    throw ("Stream timeout: {0} {1}s. Raise `$MIRA_HTTP_RESPONSE_TIMEOUT_SEC / `$MIRA_HTTP_IDLE_TIMEOUT_SEC, or set them to 0 for no limit." -f $budgetPhase, $lineBudgetSec)
+                }
+                if (Test-GemmaCancelKey) {
+                    try { $request.Abort() } catch { }
+                    if ($streamSpinnerActive) { Clear-GemmaStreamLine }
+                    throw 'GEMMA_CANCEL_REQUEST'
+                }
+                # Repaint on every tick while the first line is still missing. The
+                # old code painted once and then froze, so a silent request looked
+                # like a dead console instead of a live one.
+                if (-not $streamGotLine) {
+                    try {
+                        [Console]::ForegroundColor = 'DarkGray'
+                        [Console]::Write(("`r" + $streamSpinnerFrames[$streamSpinnerIdx % 4] + '  ' + [math]::Round($streamSpinnerSw.Elapsed.TotalSeconds,1) + 's   Ctrl+C to cancel '))
+                        [Console]::ResetColor()
+                    } catch { }
                     $streamSpinnerActive = $true
                     $streamSpinnerIdx++
                 }
-                Start-Sleep -Milliseconds 150
+                Start-Sleep -Milliseconds ([Math]::Max(50, [int]$MIRA_SPINNER_INTERVAL_MS))
             }
             $line = $streamSpinnerTask.Result
+            $streamLineWatch.Restart()
             $streamSpinnerTask = $reader.ReadLineAsync()
             if (-not $streamGotLine) {
                 $streamGotLine = $true
@@ -609,6 +675,9 @@ function Invoke-GemmaSseStream {
         }
         $reader.Dispose()
     } finally {
+        # Disposing the reader first lets a pending ReadLineAsync task fault
+        # immediately instead of lingering after an Abort().
+        try { $reader.Dispose() } catch { }
         try { $response.Close() } catch { }
     }
 
@@ -773,7 +842,7 @@ function Invoke-AntigravityTokenRequest {
     }
     $body = [string]::Join('&', $pairs)
     try {
-        return Invoke-RestMethod -Uri 'https://oauth2.googleapis.com/token' -Method Post -ContentType 'application/x-www-form-urlencoded' -Body $body -ErrorAction Stop
+        return Invoke-RestMethod -Uri 'https://oauth2.googleapis.com/token' -Method Post -ContentType 'application/x-www-form-urlencoded' -Body $body -TimeoutSec ([int]$MIRA_HTTP_BLOCKING_TIMEOUT_SEC) -ErrorAction Stop
     } catch {
         throw "Google OAuth token request failed: $($_.Exception.Message)"
     }
@@ -892,6 +961,7 @@ function Invoke-AntigravityPost {
     if ($irmCommand.Parameters.ContainsKey('SkipHeaderValidation')) {
         $requestParameters.SkipHeaderValidation = $true
     }
+    if ($MIRA_HTTP_BLOCKING_TIMEOUT_SEC -gt 0) { $requestParameters.TimeoutSec = [int]$MIRA_HTTP_BLOCKING_TIMEOUT_SEC }
     return Invoke-RestMethod @requestParameters
 }
 
@@ -1075,8 +1145,17 @@ function Invoke-GemmaAntigravityStream {
     $request.Method = "POST"
     $request.ContentType = "application/json; charset=utf-8"
     $request.Accept = "text/event-stream"
-    $request.Timeout = 600000
-    $request.ReadWriteTimeout = 600000
+    # Configurable budgets; the old fixed 600 s cap is what killed silent
+    # thinking models. 0 (or less) means no limit.
+    if ($MIRA_HTTP_RESPONSE_TIMEOUT_SEC -gt 0) {
+        $request.Timeout = [int]($MIRA_HTTP_RESPONSE_TIMEOUT_SEC * 1000)
+    } else {
+        $request.Timeout = [System.Threading.Timeout]::Infinite
+    }
+    if ($MIRA_HTTP_READ_WRITE_TIMEOUT_SEC -gt 0) {
+        $request.ReadWriteTimeout = [int]($MIRA_HTTP_READ_WRITE_TIMEOUT_SEC * 1000)
+    }
+    $request.KeepAlive = $true
     $request.ContentLength = [long]$BodyBytes.Length
     $request.AllowReadStreamBuffering = $false
     foreach ($key in $Headers.Keys) {
@@ -1225,6 +1304,7 @@ function Invoke-GemmaAntigravityStream {
         try { $isSseMode = ($response.ContentType -like 'text/event-stream*') } catch { }
 
         $streamSpinnerTask = $reader.ReadLineAsync()
+        $streamLineWatch = [Diagnostics.Stopwatch]::StartNew()
         $streamSpinnerFrames = @('.  ', '.. ', '...', '   ')
         $streamSpinnerIdx = 0
         $streamSpinnerSw = [Diagnostics.Stopwatch]::StartNew()
@@ -1232,14 +1312,36 @@ function Invoke-GemmaAntigravityStream {
         $streamGotLine = $false
         while ($true) {
             while (-not $streamSpinnerTask.IsCompleted) {
-                if (-not $streamGotLine -and -not $streamSpinnerActive) {
-                    try { [Console]::ForegroundColor = 'DarkGray'; [Console]::Write(("`r" + $streamSpinnerFrames[$streamSpinnerIdx % 4] + '  ' + [math]::Round($streamSpinnerSw.Elapsed.TotalSeconds,1) + 's ')) } catch { }
+                # Budget per line: the first line may take as long as the model
+                # needs to start answering; later gaps are idle-silence.
+                $lineBudgetSec = if ($streamGotLine) { [int]$MIRA_HTTP_IDLE_TIMEOUT_SEC } else { [int]$MIRA_HTTP_RESPONSE_TIMEOUT_SEC }
+                if ($lineBudgetSec -gt 0 -and $streamLineWatch.Elapsed.TotalSeconds -gt $lineBudgetSec) {
+                    try { $request.Abort() } catch { }
+                    if ($streamSpinnerActive) { Clear-GemmaStreamLine }
+                    $budgetPhase = if ($streamGotLine) { 'the stream stayed silent for' } else { 'no response arrived within' }
+                    throw ("Stream timeout: {0} {1}s. Raise `$MIRA_HTTP_RESPONSE_TIMEOUT_SEC / `$MIRA_HTTP_IDLE_TIMEOUT_SEC, or set them to 0 for no limit." -f $budgetPhase, $lineBudgetSec)
+                }
+                if (Test-GemmaCancelKey) {
+                    try { $request.Abort() } catch { }
+                    if ($streamSpinnerActive) { Clear-GemmaStreamLine }
+                    throw 'GEMMA_CANCEL_REQUEST'
+                }
+                # Repaint on every tick while the first line is still missing. The
+                # old code painted once and then froze, so a silent request looked
+                # like a dead console instead of a live one.
+                if (-not $streamGotLine) {
+                    try {
+                        [Console]::ForegroundColor = 'DarkGray'
+                        [Console]::Write(("`r" + $streamSpinnerFrames[$streamSpinnerIdx % 4] + '  ' + [math]::Round($streamSpinnerSw.Elapsed.TotalSeconds,1) + 's   Ctrl+C to cancel '))
+                        [Console]::ResetColor()
+                    } catch { }
                     $streamSpinnerActive = $true
                     $streamSpinnerIdx++
                 }
-                Start-Sleep -Milliseconds 150
+                Start-Sleep -Milliseconds ([Math]::Max(50, [int]$MIRA_SPINNER_INTERVAL_MS))
             }
             $line = $streamSpinnerTask.Result
+            $streamLineWatch.Restart()
             $streamSpinnerTask = $reader.ReadLineAsync()
             if (-not $streamGotLine) {
                 $streamGotLine = $true
@@ -1299,6 +1401,9 @@ function Invoke-GemmaAntigravityStream {
         }
         $reader.Dispose()
     } finally {
+        # Disposing the reader first lets a pending ReadLineAsync task fault
+        # immediately instead of lingering after an Abort().
+        try { $reader.Dispose() } catch { }
         try { $response.Close() } catch { }
     }
 
@@ -3866,6 +3971,7 @@ while ($true) {
                 $canReadConsoleKeys = $false
                 $oldTreatControlCAsInput = $null
             }
+            $script:GemmaCanReadKeys = $canReadConsoleKeys
 
         # Proactive token budget check (Task 4): before sending each round, estimate
         # the prompt size and compact/trim when it approaches MIRA_CONTEXT_TOKEN_BUDGET.
@@ -3934,6 +4040,23 @@ while ($true) {
                 }
                 $streamedResponse = $true
             } catch {
+                $streamError = [string]$_.Exception.Message
+                if ($streamError -match 'GEMMA_CANCEL_REQUEST' -or $streamError -match '^Stream timeout:') {
+                    # Ctrl+C, or a first-byte/idle budget expired. The socket is
+                    # already aborted, so roll the partial turn back and stop: never
+                    # fall back to a blocking request (that pays for the turn twice
+                    # and hides the real reason).
+                    Rollback-MiraTurn -History $Contents -StartCount $turnStartCount
+                    Write-Host "`r" -NoNewline
+                    Write-Host (' ' * 60) -NoNewline
+                    if ($streamError -match 'GEMMA_CANCEL_REQUEST') {
+                        Write-Host "`r[Request cancelled]" -ForegroundColor Yellow
+                    } else {
+                        Write-Host "`r$streamError" -ForegroundColor Red
+                    }
+                    $toolLoop = $false
+                    break
+                }
                 $streamFallback = $true
                 Write-Host "[SSE] Streaming failed: $($_.Exception.Message)" -ForegroundColor Yellow
                 if (Test-GemmaSseFallbackEligible -ErrorRecord $_) {
@@ -3963,7 +4086,7 @@ while ($true) {
             $powershell = [Management.Automation.PowerShell]::Create()
             $powershell.Runspace = $runspace
             [void]$powershell.AddScript({
-                param($u, $b, $h)
+                param($u, $b, $h, $to)
                 # Retry transient HTTP failures without changing the serialized request.
                 for ($attempt = 0; $attempt -lt 4; $attempt++) {
                     try {
@@ -3975,6 +4098,7 @@ while ($true) {
                             Body = $b
                             ErrorAction = 'Stop'
                         }
+                        if ($to -gt 0) { $requestParameters.TimeoutSec = [int]$to }
                         # Preserve the Antigravity client header verbatim on PowerShell 7.
                         $irmCommand = Get-Command Invoke-RestMethod
                         if ($h.ContainsKey('User-Agent') -and $irmCommand.Parameters.ContainsKey('SkipHeaderValidation')) {
@@ -4002,7 +4126,7 @@ while ($true) {
                         Start-Sleep -Seconds ([int]$delay)
                     }
                 }
-            }).AddArgument($url).AddArgument($utf8Bytes).AddArgument($requestHeaders)
+            }).AddArgument($url).AddArgument($utf8Bytes).AddArgument($requestHeaders).AddArgument([int]$MIRA_HTTP_BLOCKING_TIMEOUT_SEC)
             $asyncResult = $powershell.BeginInvoke()
 
             $cancelled = $false
@@ -4019,7 +4143,7 @@ while ($true) {
                 $frame = $frames[$i % $frames.Length]
                 $elapsed = [int]$sw.ElapsedMilliseconds
                 Write-Host "`r$frame  $([math]::Round($elapsed/1000, 1))s " -NoNewline -ForegroundColor DarkGray
-                Start-Sleep -Milliseconds $MIRA_SPINNER_INTERVAL_MS
+                Start-Sleep -Milliseconds ([Math]::Max(50, [int]$MIRA_SPINNER_INTERVAL_MS))
                 $i++
             }
             $sw.Stop()
@@ -4487,6 +4611,7 @@ while ($true) {
             if ($script:OneShot) { $script:OneShotCompleted = $true }
         }
         finally {
+            $script:GemmaCanReadKeys = $false
             if ($null -ne $oldTreatControlCAsInput) {
                 try { [Console]::TreatControlCAsInput = $oldTreatControlCAsInput } catch {}
             }
