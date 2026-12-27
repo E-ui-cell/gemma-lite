@@ -297,6 +297,27 @@ function Invoke-GemmaSelfTest {
         Test-One -Name 'env override conversion runs' -Ok $false -Detail $_.Exception.Message
     }
 
+    # ---- 8a2. completion comes from the help table, not from a hardcoded chain
+    try {
+        $debugOpts = @(Get-GemmaCompletionCandidates -Line '.debug ')
+        Test-One -Name 'completion: .debug offers trace and history' -Ok (($debugOpts -contains 'trace') -and ($debugOpts -contains 'history') -and ($debugOpts -contains 'status')) -Detail ($debugOpts -join ',')
+        # The regression that motivated this: '.models refresh' existed in .help but Tab beeped.
+        $modelsOpts = @(Get-GemmaCompletionCandidates -Line '.models ')
+        Test-One -Name 'completion: .models offers refresh' -Ok ($modelsOpts -contains 'refresh') -Detail ($modelsOpts -join ',')
+        $readonlyOpts = @(Get-GemmaCompletionCandidates -Line '.readonly ')
+        Test-One -Name 'completion: .readonly offers on and off' -Ok (($readonlyOpts -contains 'on') -and ($readonlyOpts -contains 'off')) -Detail ($readonlyOpts -join ',')
+        $traceOpts = @(Get-GemmaCompletionCandidates -Line '.debug tr')
+        Test-One -Name 'completion: a typed prefix filters' -Ok ($traceOpts.Count -eq 1 -and $traceOpts[0] -eq 'trace') -Detail ($traceOpts -join ',')
+        $helpOpts = @(Get-GemmaCompletionCandidates -Line '.help ')
+        Test-One -Name 'completion: .help offers command names' -Ok ($helpOpts.Count -ge 20) -Detail ([string]$helpOpts.Count)
+        $cmdOpts = @(Get-GemmaCompletionCandidates -Line '.mo')
+        Test-One -Name 'completion: command names complete by prefix' -Ok (($cmdOpts -contains '.model') -and ($cmdOpts -contains '.models')) -Detail ($cmdOpts -join ',')
+        $noOpts = @(Get-GemmaCompletionCandidates -Line '.nonsense x')
+        Test-One -Name 'completion: an unknown command offers nothing' -Ok ($noOpts.Count -eq 0) -Detail ($noOpts -join ',')
+    } catch {
+        Test-One -Name 'completion candidates run' -Ok $false -Detail $_.Exception.Message
+    }
+
     # ---- 8b2. the model catalogue cache round-trips and refuses junk
     $savedCacheDir = [string]$MIRA_MODEL_CACHE_DIR
     $tmpCacheDir = Join-Path ([IO.Path]::GetTempPath()) ('gemma_cache_' + [guid]::NewGuid().ToString('N'))

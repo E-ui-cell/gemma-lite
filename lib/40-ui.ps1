@@ -40,7 +40,7 @@ $script:GemCommandHelp = [ordered]@{
         @('.plan [clear]',          'show or clear the task plan'),
         @('.stats',                 'turns, tokens, cache hits, estimate calibration'),
         @('.usage',                 'token usage for this session'),
-        @('.debug [on|off]',        'diagnostics panel'),
+        @('.debug on|off|trace|history|status', 'diagnostics panel'),
         @('.cd <path>',             'change directory'),
         @('.file [path] [prompt]',  'attach a file'),
         @('.text [path] [prompt]',  'attach a text or code file'),
@@ -50,10 +50,10 @@ $script:GemCommandHelp = [ordered]@{
     'Model'       = @(
         @('.model [provider:]id',   'switch model (aliases and "list" work)'),
         @('.models [refresh]',      'provider and model catalogue (cached)'),
-        @('.effort [level]',        'reasoning effort'),
+        @('.effort off|low|medium|high|xhigh|max', 'reasoning effort'),
         @('.verbose [on|off]',      'stream reasoning live, show full commands'),
         @('.sse [on|off|status]',   'streaming transport'),
-        @('.grounding [on|off]',    'Google Search grounding')
+        @('.grounding on|off|status', 'Google Search grounding')
     )
     'Permissions' = @(
         @('.ask',                   'confirm destructive tool calls (default)'),
@@ -73,6 +73,71 @@ $script:GemCommandHelp = [ordered]@{
     'Help'        = @(
         @('.help [command]',        'this list, or one command in detail')
     )
+}
+
+function Get-GemmaCommandOptionList {
+    # The argument words for a command, read out of its .help usage string. That string is the
+    # only place the list is written, so completion and help cannot drift apart - which is
+    # exactly what happened when '.models refresh' was added and Tab never learned about it.
+    param([string]$Command)
+    if ([string]::IsNullOrWhiteSpace($Command)) { return @() }
+    $want = $Command.Trim()
+    if (-not $want.StartsWith('.')) { $want = '.' + $want }
+    $placeholders = @('path', 'name', 'id', 'n', 'command', 'prompt', 'file', 'level', 'request', 'provider', 'model', 'project', 'a', 'b')
+    foreach ($group in $script:GemCommandHelp.Keys) {
+        foreach ($entry in $script:GemCommandHelp[$group]) {
+            $usage = [string]$entry[0]
+            $bare = ($usage -split '\s+')[0]
+            if ($bare -ne $want) { continue }
+            $rest = $usage.Substring($bare.Length).Trim()
+            if ([string]::IsNullOrWhiteSpace($rest)) { return @() }
+            $options = New-Object System.Collections.Generic.List[string]
+            foreach ($token in ($rest -split '\s+')) {
+                $clean = $token.Trim('[', ']', '<', '>', '(', ')')
+                if ([string]::IsNullOrWhiteSpace($clean)) { continue }
+                foreach ($alt in ($clean -split '\|')) {
+                    $word = $alt.Trim().Trim('[', ']', '<', '>', '(', ')')
+                    if ([string]::IsNullOrWhiteSpace($word)) { continue }
+                    if ($word -notmatch '^[a-z][a-z0-9-]*$') { continue }
+                    if ($placeholders -contains $word) { continue }
+                    [void]$options.Add($word)
+                }
+            }
+            return @($options | Select-Object -Unique)
+        }
+    }
+    return @()
+}
+
+function Get-GemmaCompletionCandidates {
+    # Every candidate word for the token under the cursor. Pure apart from the dynamic sources
+    # (commands, skills, cached models), which is why it can be tested directly.
+    param([string]$Line)
+    if ([string]::IsNullOrWhiteSpace($Line)) { return @() }
+    $trimmed = $Line.TrimStart()
+    if (-not $trimmed.StartsWith('.')) { return @() }
+    $parts = @($trimmed -split '\s+')
+    if ($parts.Count -lt 2) {
+        $prefix = [string]$parts[0]
+        return @($script:GemCommands | Where-Object { $_.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) })
+    }
+    $command = [string]$parts[0]
+    $partial = [string]$parts[$parts.Count - 1]
+    switch ($command.ToLowerInvariant()) {
+        '.help' {
+            return @($script:GemCommands | Where-Object { $_.StartsWith($partial, [StringComparison]::OrdinalIgnoreCase) })
+        }
+        '.skill' {
+            return @(Get-GemmaSkillCompletions $partial)
+        }
+        '.model' {
+            return @(Get-GemmaModelCompletions $partial)
+        }
+        default {
+            $options = @(Get-GemmaCommandOptionList -Command $command)
+            return @($options | Where-Object { $_.StartsWith($partial, [StringComparison]::OrdinalIgnoreCase) })
+        }
+    }
 }
 
 function Show-GemmaHelp {
@@ -538,12 +603,16 @@ function Read-GemLineConsole {
                 else { [Console]::Beep(700,60) }
                 continue
             }
-            if ($b -match '^\.(?:grounding|auth|effort|verbose|sse)\s+(\S*)$') {
-                $options = if ($b.StartsWith('.grounding')) { @('on','off','status') } elseif ($b.StartsWith('.effort')) { @('off','low','medium','high','xhigh','max') } elseif ($b.StartsWith('.verbose')) { @('on','off') } elseif ($b.StartsWith('.sse')) { @('on','off','status') } else { @('login','status','logout') }
-                $m = @($options | Where-Object { $_.StartsWith($matches[1],[StringComparison]::OrdinalIgnoreCase) })
-                if ($m.Count -eq 1) { $head = if ($b.StartsWith('.grounding')) { '.grounding ' } elseif ($b.StartsWith('.effort')) { '.effort ' } elseif ($b.StartsWith('.verbose')) { '.verbose ' } elseif ($b.StartsWith('.sse')) { '.sse ' } else { '.auth ' }; $old=$b; $b=$head+$m[0]; $c=$b.Length; Redraw $old $b $c }
-                elseif ($m.Count -gt 1) { [Console]::Write("`r`n"+($m -join '  ')+ "`r`nYou: "); $row=[Console]::CursorTop; Redraw '' $b $c }
-                else { [Console]::Beep(700,60) }
+            # Everything else: argument words come from the .help usage string, so any command
+            # that documents its options is completable by construction.
+            if ($b -match '^\.[^\s]+\s+\S*$') {
+                $m = @(Get-GemmaCompletionCandidates -Line $b)
+                if ($m.Count -eq 1) {
+                    $head = ([regex]::Match($b, '^(\.[^\s]+\s+)[^\s]*$')).Groups[1].Value
+                    $old=$b; $b=$head+$m[0]; $c=$b.Length; Redraw $old $b $c
+                } elseif ($m.Count -gt 1) {
+                    [Console]::Write("`r`n"+($m -join '  ')+"`r`n> "); $row=[Console]::CursorTop; Redraw '' $b $c
+                } else { [Console]::Beep(700,60) }
                 continue
             }
 
