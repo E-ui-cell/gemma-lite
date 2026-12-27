@@ -7,7 +7,7 @@
 # Mira owns the console input buffer through Read-GemLineFallback.
 $script:UsePSReadLine = $false
 
-$script:GemCommands = @('.q','.clear','.diff','.file','.text','.save','.undo','.tools','.retry','.edit','.history','.debug','.last','.copy','.usage','.stats','.plan','.models','.sessions','.exportsession','.loadsession','.shot','.model','.effort','.verbose','.sse','.auth','.grounding','.ask','.autopilot','.readonly','.skills','.skill')
+$script:GemCommands = @('.help','.q','.cd','.clear','.diff','.file','.text','.save','.undo','.tools','.retry','.edit','.history','.debug','.last','.copy','.usage','.stats','.plan','.models','.sessions','.exportsession','.loadsession','.shot','.model','.effort','.verbose','.sse','.auth','.grounding','.ask','.autopilot','.readonly','.skills','.skill')
 
 function Get-GemCommands([string]$p) {
     @(
@@ -17,6 +17,99 @@ function Get-GemCommands([string]$p) {
         Where-Object { $_.Name.StartsWith($p,[StringComparison]::OrdinalIgnoreCase) } |
         Select-Object -ExpandProperty Name
     )
+}
+
+# Command reference (.help). Grouped by what the user is trying to do, because that
+# is how people look for a command - not alphabetically, and not as one long line.
+# Every entry here is also in $script:GemCommands; the contract test checks that each
+# listed command has a handler, so a stale entry cannot hide.
+$script:GemCommandHelp = [ordered]@{
+    'Session'     = @(
+        @('.q',                  'quit'),
+        @('.clear',              'reset the conversation history'),
+        @('.retry',              'resend the previous prompt'),
+        @('.edit',               'edit the last prompt and resend it'),
+        @('.last',               'print the last answer'),
+        @('.copy',               'copy the last answer to the clipboard'),
+        @('.save',               'save code blocks from the last answer to files'),
+        @('.undo',               'revert the last file write')
+    )
+    'Context'     = @(
+        @('.history [n|clear|path]', 'prompt history'),
+        @('.tools',                 'tools with kind, gate and arguments'),
+        @('.plan [clear]',          'show or clear the task plan'),
+        @('.stats',                 'turns, tokens, cache hits, estimate calibration'),
+        @('.usage',                 'token usage for this session'),
+        @('.debug [on|off]',        'diagnostics panel'),
+        @('.cd <path>',             'change directory'),
+        @('.file [path] [prompt]',  'attach a file'),
+        @('.text [path] [prompt]',  'attach a text or code file'),
+        @('.shot [prompt]',         'attach the screenshot on the clipboard'),
+        @('.diff "a" "b" [prompt]', 'compare two files, optionally through the model')
+    )
+    'Model'       = @(
+        @('.model [provider:]id',   'switch model (aliases and "list" work)'),
+        @('.models',                'provider and model catalogue'),
+        @('.effort [level]',        'reasoning effort'),
+        @('.verbose [on|off]',      'stream reasoning live, show full commands'),
+        @('.sse [on|off|status]',   'streaming transport'),
+        @('.grounding [on|off]',    'Google Search grounding')
+    )
+    'Permissions' = @(
+        @('.ask',                   'confirm destructive tool calls (default)'),
+        @('.autopilot',             'run tool calls without confirmation'),
+        @('.readonly [on|off]',     'deny write, exec and screen tools'),
+        @('.skills',                'list skill playbooks'),
+        @('.skill <name>',          'load a skill playbook')
+    )
+    'Sessions'    = @(
+        @('.sessions',              'list saved sessions'),
+        @('.exportsession [path]',  'write this session to JSON'),
+        @('.loadsession <file>',    'load a session (validated and repaired)')
+    )
+    'Account'     = @(
+        @('.auth login|status|logout', 'Google Antigravity sign-in')
+    )
+    'Help'        = @(
+        @('.help [command]',        'this list, or one command in detail')
+    )
+}
+
+function Show-GemmaHelp {
+    param([string]$Command = '')
+    if (-not [string]::IsNullOrWhiteSpace($Command)) {
+        $want = $Command.Trim()
+        if (-not $want.StartsWith('.')) { $want = '.' + $want }
+        foreach ($group in $script:GemCommandHelp.Keys) {
+            foreach ($entry in $script:GemCommandHelp[$group]) {
+                $usage = [string]$entry[0]
+                $bare = ($usage -split ' ')[0]
+                if ($bare -eq $want -or $usage -eq $want) {
+                    Write-Host ''
+                    Write-Host ('  ' + $usage) -ForegroundColor Cyan
+                    Write-Host ('      ' + [string]$entry[1]) -ForegroundColor Gray
+                    Write-Host ('      group: ' + [string]$group) -ForegroundColor DarkGray
+                    Write-Host ''
+                    return
+                }
+            }
+        }
+        Write-Host ("`n[No help for '" + $Command + "'. Type .help for the full list.]") -ForegroundColor Yellow
+        return
+    }
+    Write-Host ''
+    Write-Host '  Commands' -ForegroundColor DarkCyan
+    foreach ($group in $script:GemCommandHelp.Keys) {
+        Write-Host ''
+        Write-Host ('  ' + [string]$group) -ForegroundColor DarkCyan
+        foreach ($entry in $script:GemCommandHelp[$group]) {
+            Write-Host ('    {0,-26} {1}' -f [string]$entry[0], [string]$entry[1]) -ForegroundColor Gray
+        }
+    }
+    Write-Host ''
+    Write-Host '  Anything else is a prompt. .help <command> explains one of them.' -ForegroundColor DarkGray
+    Write-Host '  !<command> runs a local command directly; -p one-shot, -e generate a command.' -ForegroundColor DarkGray
+    Write-Host ''
 }
 
 function Get-GemFiles([string]$p) {

@@ -103,6 +103,13 @@ while ($true) {
     # ==========================================================================
     # SYSTEM COMMANDS
     # ==========================================================================
+    if ($trimmedInput -eq ".help" -or $trimmedInput -match '^\.help\s+(\S+)$') {
+        $helpArg = ''
+        if ($trimmedInput -match '^\.help\s+(\S+)$') { $helpArg = [string]$Matches[1] }
+        Show-GemmaHelp -Command $helpArg
+        continue
+    }
+
     if ($trimmedInput -eq ".q" -or $trimmedInput -eq "quit") { break }
 
         if ($trimmedInput -eq ".cd" -or $trimmedInput -match '^\.cd\s+(.+)$') {

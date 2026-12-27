@@ -254,6 +254,23 @@ foreach ($c in $budgetChecks) {
 }
 Check -Name "stream timeout is named in its error" -Ok ($text -match 'Stream timeout:') -Detail "the user cannot tell which budget fired"
 
+# ---------------------------------------------------------------- 7a. completion list and help agree
+# $script:GemCommands drives tab completion, $script:GemCommandHelp drives .help. If they
+# drift, completion offers a command the help does not explain, or the reverse. Both are
+# literal lists in the source, so compare them directly.
+$completionBlock = [regex]::Match($text, '(?s)\$script:GemCommands\s*=\s*@\((.*?)\)')
+$helpBlock = [regex]::Match($text, '(?s)\$script:GemCommandHelp\s*=\s*\[ordered\]@\{(.*?)\n\}')
+if ($completionBlock.Success -and $helpBlock.Success) {
+    $completionNames = @([regex]::Matches($completionBlock.Groups[1].Value, "'(\.[a-z]+)'") | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
+    $helpNames = @([regex]::Matches($helpBlock.Groups[1].Value, "@\('(\.[a-z]+)") | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
+    $undocumented = @($completionNames | Where-Object { $helpNames -notcontains $_ })
+    $unknown = @($helpNames | Where-Object { $completionNames -notcontains $_ })
+    Check -Name "every completable command is documented in .help" -Ok ($undocumented.Count -eq 0) -Detail ("missing from .help: " + ($undocumented -join ', '))
+    Check -Name "every .help entry is a real command" -Ok ($unknown.Count -eq 0) -Detail ("not in the command list: " + ($unknown -join ', '))
+} else {
+    Check -Name "command list and .help table are readable" -Ok $false -Detail "could not parse one of the lists"
+}
+
 # ---------------------------------------------------------------- 7b. every internal call names a real function
 # A misspelled helper in a cold branch passes every other check: the parser is happy,
 # the registry is happy, and the typo only surfaces the day that branch runs. Text
