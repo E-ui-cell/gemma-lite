@@ -1693,6 +1693,10 @@ $script:GemmaAutoApproveTools = @('get_current_datetime', 'get_tool_output', 're
 # one-line summary used by .tools. Dispatch still lives in the switch - this is
 # the metadata layer, so nothing has to guess and unknown tools are rejected
 # before they reach a handler.
+# FEAT-J9: a plan the model writes down once and can re-read after compaction.
+# Deliberately plain text (not a schema) so it costs a few tokens, never a round.
+$script:GemmaPlan = ''
+
 $script:GemmaToolSpec = [ordered]@{
     get_current_datetime = @{ Kind = 'read';   Required = @();                      Summary = 'Host date, time, weekday, timezone' }
     get_tool_output      = @{ Kind = 'read';   Required = @('id');                  Summary = 'Page through an offloaded tool output by id' }
@@ -1701,6 +1705,7 @@ $script:GemmaToolSpec = [ordered]@{
     glob                 = @{ Kind = 'read';   Required = @('pattern');             Summary = 'Find files by pattern' }
     grep                 = @{ Kind = 'read';   Required = @('pattern');             Summary = 'Regex search across files' }
     get_skill            = @{ Kind = 'read';   Required = @('skill');               Summary = 'Load a built-in or user skill' }
+    update_plan          = @{ Kind = 'read';   Required = @('steps');               Summary = 'Record the step plan for this task' }
     web_search           = @{ Kind = 'net';    Required = @('query');               Summary = 'Google/Bing search with grounding' }
     write_file           = @{ Kind = 'write';  Required = @('path', 'content');     Summary = 'Create or overwrite a file (backup + .undo)' }
     edit_file            = @{ Kind = 'write';  Required = @('path', 'old_str');     Summary = 'Exact-string replacement inside a file' }
@@ -2085,6 +2090,16 @@ function Invoke-GemmaGrepTool {
     } catch {
         return @{ error = "grep failed: $($_.Exception.Message)" }
     }
+}
+
+# FEAT-J9: the model's own checklist. Kept outside the transcript so it survives
+# compaction; the tool result tells the model it was stored.
+function Invoke-GemmaPlanTool {
+    param([string]$Steps)
+    if ([string]::IsNullOrWhiteSpace($Steps)) { return @{ error = 'update_plan requires the current step list.' } }
+    $script:GemmaPlan = $Steps
+    Write-Host "`n[Plan updated - $(@(($Steps -split "`r?`n") | Where-Object { $_.Trim() }).Count) line(s)]" -ForegroundColor DarkCyan
+    return @{ saved = $true; note = 'Plan stored. Re-read it with .plan or the model may restate it; it survives context compaction.'; steps = $Steps }
 }
 
 function Invoke-GemmaListDirTool {
@@ -3394,7 +3409,7 @@ $script:MiraHistoryMax = $MIRA_MAX_HISTORY
 # Mira owns the console input buffer through Read-GemLineFallback.
 $script:UsePSReadLine = $false
 
-$script:GemCommands = @('.q','.clear','.diff','.file','.text','.save','.undo','.tools','.retry','.last','.copy','.usage','.sessions','.exportsession','.loadsession','.shot','.model','.effort','.verbose','.sse','.auth','.grounding','.ask','.autopilot','.readonly','.skills','.skill')
+$script:GemCommands = @('.q','.clear','.diff','.file','.text','.save','.undo','.tools','.retry','.last','.copy','.usage','.plan','.models','.sessions','.exportsession','.loadsession','.shot','.model','.effort','.verbose','.sse','.auth','.grounding','.ask','.autopilot','.readonly','.skills','.skill')
 
 function Get-GemCommands([string]$p) {
     @(
@@ -4246,7 +4261,7 @@ function Repair-GemmaMessages {
 # Short interactive entry points: -p asks Mira; -e generates a command without running it.
 if (-not $script:OneShot) {
     try { Clear-Host } catch {}
-    Write-Host "Commands: '.q' | '.clear' | '.save' | '.undo' | '.tools' | '.retry' | '.last' | '.copy' | '.usage' | '.sessions' | '.exportsession' | '.loadsession' | '.diff' | '.text' | '.file' | '.shot' | '.model [provider:model-id]' | '.effort' | '.verbose' | '.sse' | '.auth' | '.grounding' | '.ask' | '.autopilot' | '.readonly [on|off]' | '.skills' | '.skill <name>' | '!<cmd>' | '-p <request>' | '-e <command request>'`n" -ForegroundColor DarkGray
+    Write-Host "Commands: '.q' | '.clear' | '.save' | '.undo' | '.tools' | '.retry' | '.last' | '.copy' | '.usage' | '.plan' | '.models' | '.sessions' | '.exportsession' | '.loadsession' | '.diff' | '.text' | '.file' | '.shot' | '.model [provider:model-id]' | '.effort' | '.verbose' | '.sse' | '.auth' | '.grounding' | '.ask' | '.autopilot' | '.readonly [on|off]' | '.skills' | '.skill <name>' | '!<cmd>' | '-p <request>' | '-e <command request>'`n" -ForegroundColor DarkGray
 }
 
 # ==============================================================================
@@ -4438,6 +4453,35 @@ while ($true) {
         $requestedModel = ""
         if ($trimmedInput.Length -gt 6) { $requestedModel = $trimmedInput.Substring(6).Trim() }
         Invoke-GeminiModelSwitcher -RequestedModel $requestedModel
+        continue
+    }
+
+    if ($trimmedInput -eq ".models") {
+        Write-Host ("`n[Provider] {0}    [Model] {1}" -f [string]$script:Provider, [string]$script:MODEL) -ForegroundColor DarkCyan
+        try {
+            $catalogue = @(Get-GeminiModels)
+            if ($catalogue.Count -eq 0) {
+                Write-Host '  (the provider returned no model list)' -ForegroundColor Gray
+            } else {
+                foreach ($m in $catalogue) {
+                    $mark = if ([string]$m.name -eq [string]$script:MODEL -or ('models/' + [string]$script:MODEL) -eq [string]$m.name) { '*' } else { ' ' }
+                    Write-Host ("  {0} {1}" -f $mark, [string]$m.name) -ForegroundColor $(if ($mark -eq '*') { 'Green' } else { 'Gray' })
+                }
+                Write-Host '  switch with .model <id>, or .model <provider>:<id>' -ForegroundColor DarkGray
+            }
+        } catch {
+            Write-Host ("  could not list models: {0}" -f $_.Exception.Message) -ForegroundColor Yellow
+        }
+        continue
+    }
+
+    if ($trimmedInput -eq ".plan") {
+        if ([string]::IsNullOrWhiteSpace([string]$script:GemmaPlan)) {
+            Write-Host "`n[No plan recorded yet - the model writes one with the update_plan tool]" -ForegroundColor Yellow
+        } else {
+            Write-Host "`n[Plan]" -ForegroundColor DarkCyan
+            foreach ($planLine in ([string]$script:GemmaPlan -split "`r?`n")) { Write-Host ("  " + $planLine) -ForegroundColor Gray }
+        }
         continue
     }
 
@@ -4891,6 +4935,11 @@ public static class GemmaNativeWindowsDpi {
             name = "read_file"
             description = "Read a text file with line numbers. Read-only and auto-approved: prefer this over run_powershell for looking at file contents. Returns at most `$MIRA_READ_FILE_MAX_LINES lines per call; use start_line/line_count to page through a big file instead of re-reading it whole. Binary and oversized files are refused."
             parameters = @{ type = "object"; properties = @{ path = @{ type = "string"; description = "File path (absolute, or relative to the current directory)." }; start_line = @{ type = "integer"; description = "First line to return (1-based, default 1)." }; line_count = @{ type = "integer"; description = "How many lines to return (default and maximum 400)." } }; required = @("path") }
+        },
+        @{
+            name = "update_plan"
+            description = "Record or replace the step plan for the current task (a short checklist, one step per line, with marks like [x] / [ ] / [~]). Call it when starting a multi-step task and whenever a step completes. The plan is stored outside the transcript, so it survives context compaction; keep it short."
+            parameters = @{ type = "object"; properties = @{ steps = @{ type = "string"; description = "The whole plan as text, one step per line." } }; required = @("steps") }
         },
         @{
             name = "list_dir"
@@ -5562,6 +5611,9 @@ public static class GemmaNativeWindowsDpi {
                             try { if ($null -ne $call.args.start_line) { $rfStart = [int]$call.args.start_line } } catch { }
                             try { if ($null -ne $call.args.line_count) { $rfCount = [int]$call.args.line_count } } catch { }
                             $toolResult = Invoke-GemmaReadFileTool -Path ([string]$call.args.path) -StartLine $rfStart -LineCount $rfCount
+                        }
+                        "update_plan" {
+                            $toolResult = Invoke-GemmaPlanTool -Steps ([string]$call.args.steps)
                         }
                         "list_dir" {
                             $ldMax = 200
