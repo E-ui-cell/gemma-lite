@@ -138,6 +138,8 @@ $MIRA_AGENTS_MAX_CHARS = 12000              # how much of AGENTS.md to inject
 $MIRA_AUDIT_LOG = ''
 $MIRA_BACKUP_DIR = ''                       # where write_file keeps backups; '' = next to the file as .bak_<stamp>
 $MIRA_GATE_SCREEN_TOOLS = $true             # ask before screen capture / clipboard tools in .ask mode
+$MIRA_TRACE = $false                        # one line per request: provider, model, transport, seconds
+$MIRA_CONFIG_FILE = $(if ($env:GEMMA_CONFIG) { $env:GEMMA_CONFIG } else { Join-Path (Join-Path $HOME '.gemma') 'config.json' })
 
 $MIRA_TOOL_MEMORY_MAX_BYTES = 200000        # Tool outputs above this are offloaded to disk; only a summary stays in context
 $MIRA_TOOL_MEMORY_DIR = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'MiraToolMemory'
@@ -161,6 +163,35 @@ $MIRA_HTTP_RESPONSE_TIMEOUT_SEC  = 1800   # connect + response headers, and the 
 $MIRA_HTTP_IDLE_TIMEOUT_SEC      = 1800   # silence allowed between stream lines after the first one
 $MIRA_HTTP_BLOCKING_TIMEOUT_SEC  = 1800   # Invoke-RestMethod -TimeoutSec for non-streaming calls
 $MIRA_HTTP_READ_WRITE_TIMEOUT_SEC = 3600  # socket-level read/write; keep it ABOVE the idle budget so the stream watchdog reports the reason first
+# Overlay a JSON config file on the defaults above so knobs can be changed
+# without editing this script (FEAT-J7). Precedence: defaults < config file.
+# Unknown keys are listed once and ignored; a broken file never blocks startup.
+$script:GemmaConfigLoaded = $null
+try {
+    if (-not [string]::IsNullOrWhiteSpace([string]$MIRA_CONFIG_FILE) -and (Test-Path -LiteralPath ([string]$MIRA_CONFIG_FILE) -PathType Leaf)) {
+        $configText = Get-Content -LiteralPath ([string]$MIRA_CONFIG_FILE) -Raw -Encoding UTF8
+        if (-not [string]::IsNullOrWhiteSpace($configText)) {
+            $configData = $configText | ConvertFrom-Json
+            $appliedKeys = New-Object System.Collections.Generic.List[string]
+            $unknownKeys = New-Object System.Collections.Generic.List[string]
+            foreach ($prop in $configData.PSObject.Properties) {
+                $name = [string]$prop.Name
+                if ($name -notmatch '^MIRA_[A-Z0-9_]+$') { continue }
+                $existing = Get-Variable -Name $name -Scope Script -ErrorAction SilentlyContinue
+                if ($null -eq $existing) { [void]$unknownKeys.Add($name); continue }
+                try {
+                    Set-Variable -Name $name -Value $prop.Value -Scope Script -Force
+                    [void]$appliedKeys.Add($name)
+                } catch { }
+            }
+            $script:GemmaConfigLoaded = [string]$MIRA_CONFIG_FILE
+            Write-Host ("[Config] {0}: {1} setting(s) applied{2}" -f $script:GemmaConfigLoaded, $appliedKeys.Count, $(if ($unknownKeys.Count -gt 0) { "; ignored unknown: " + ($unknownKeys -join ', ') } else { '' })) -ForegroundColor DarkGray
+        }
+    }
+} catch {
+    Write-Host ("[Config] could not read {0}: {1}" -f [string]$MIRA_CONFIG_FILE, $_.Exception.Message) -ForegroundColor Yellow
+}
+
 $MIRA_CONSOLE_TITLE = 'GEMMA CLI'
 function Update-GemmaWindowTitle { try { $Host.UI.RawUI.WindowTitle = "GEMMA LITE  $((Get-Location).Path)" } catch {} }
 Update-GemmaWindowTitle
@@ -3195,7 +3226,7 @@ $script:MiraHistoryMax = $MIRA_MAX_HISTORY
 # Mira owns the console input buffer through Read-GemLineFallback.
 $script:UsePSReadLine = $false
 
-$script:GemCommands = @('.q','.clear','.diff','.file','.text','.save','.undo','.tools','.exportsession','.loadsession','.shot','.model','.effort','.verbose','.sse','.auth','.grounding','.ask','.autopilot','.skills','.skill')
+$script:GemCommands = @('.q','.clear','.diff','.file','.text','.save','.undo','.tools','.last','.copy','.usage','.exportsession','.loadsession','.shot','.model','.effort','.verbose','.sse','.auth','.grounding','.ask','.autopilot','.skills','.skill')
 
 function Get-GemCommands([string]$p) {
     @(
@@ -4033,7 +4064,7 @@ function Repair-GemmaMessages {
 # Short interactive entry points: -p asks Mira; -e generates a command without running it.
 if (-not $script:OneShot) {
     try { Clear-Host } catch {}
-    Write-Host "Commands: '.q' | '.clear' | '.save' | '.undo' | '.tools' | '.exportsession' | '.loadsession' | '.diff' | '.text' | '.file' | '.shot' | '.model [provider:model-id]' | '.effort' | '.verbose' | '.sse' | '.auth' | '.grounding' | '.ask' | '.autopilot' | '.skills' | '.skill <name>' | '!<cmd>' | '-p <request>' | '-e <command request>'`n" -ForegroundColor DarkGray
+    Write-Host "Commands: '.q' | '.clear' | '.save' | '.undo' | '.tools' | '.last' | '.copy' | '.usage' | '.exportsession' | '.loadsession' | '.diff' | '.text' | '.file' | '.shot' | '.model [provider:model-id]' | '.effort' | '.verbose' | '.sse' | '.auth' | '.grounding' | '.ask' | '.autopilot' | '.skills' | '.skill <name>' | '!<cmd>' | '-p <request>' | '-e <command request>'`n" -ForegroundColor DarkGray
 }
 
 # ==============================================================================
@@ -4210,6 +4241,41 @@ while ($true) {
         $requestedModel = ""
         if ($trimmedInput.Length -gt 6) { $requestedModel = $trimmedInput.Substring(6).Trim() }
         Invoke-GeminiModelSwitcher -RequestedModel $requestedModel
+        continue
+    }
+
+    if ($trimmedInput -eq ".last") {
+        if ([string]::IsNullOrWhiteSpace([string]$script:LastAnswer)) {
+            Write-Host "`n[No model answer yet in this session]" -ForegroundColor Yellow
+        } else {
+            Write-Host ("`n" + [string]$script:LastAnswer) -ForegroundColor Cyan
+        }
+        continue
+    }
+
+    if ($trimmedInput -eq ".copy") {
+        if ([string]::IsNullOrWhiteSpace([string]$script:LastAnswer)) {
+            Write-Host "`n[No model answer yet in this session]" -ForegroundColor Yellow
+        } else {
+            $copied = $false
+            try {
+                if (Get-Command Set-Clipboard -ErrorAction SilentlyContinue) { Set-Clipboard -Value ([string]$script:LastAnswer); $copied = $true }
+            } catch { }
+            if (-not $copied) {
+                try { [string]$script:LastAnswer | clip.exe; $copied = $true } catch { }
+            }
+            if ($copied) { Write-Host "`n[Last answer copied to the clipboard]" -ForegroundColor Green }
+            else { Write-Host "`n[Could not reach the clipboard]" -ForegroundColor Red }
+        }
+        continue
+    }
+
+    if ($trimmedInput -eq ".usage") {
+        Write-Host "`n[Usage]" -ForegroundColor DarkCyan
+        Write-Host ("  turns            : {0}" -f [int]$script:SessionTurns) -ForegroundColor Gray
+        Write-Host ("  prompt tokens    : {0}" -f [int]$script:SessionPromptTokens) -ForegroundColor Gray
+        Write-Host ("  completion tokens: {0}" -f [int]$script:SessionCompletionTokens) -ForegroundColor Gray
+        Write-Host ("  last request     : {0} prompt token(s)" -f [int]$script:LastPromptTokens) -ForegroundColor Gray
         continue
     }
 
@@ -4626,6 +4692,9 @@ while ($true) {
     # One stopwatch and token accumulator cover the entire turn, including
     # function-call rounds, so the final header reports total request time.
     $turnStopwatch = [Diagnostics.Stopwatch]::StartNew()
+    $script:SessionPromptTokens = [int]$script:SessionPromptTokens
+    $script:SessionCompletionTokens = [int]$script:SessionCompletionTokens
+    $script:SessionTurns = [int]$script:SessionTurns
     $turnPromptTokens = 0
     $turnCompletionTokens = 0
 
@@ -4738,6 +4807,7 @@ while ($true) {
         # ==========================================================================
         $streamedResponse = $false
         $streamFallback = $false
+        $requestWatch = [Diagnostics.Stopwatch]::StartNew()
         if ([bool]$script:EnableStreaming) {
             try {
                 if ($usingAntigravityOAuth -or (-not $usingNvidia)) {
@@ -5025,6 +5095,10 @@ while ($true) {
             if ($usingNvidia -and -not $streamedResponse) {   # streamed responses are already Gemini-shaped
                 if ($null -ne $response.error) { throw "NVIDIA API error: $([string]$response.error.message)" }
                 $response = ConvertFrom-GemmaNvidiaResponse -Response $response
+            }
+
+            if ([bool]$MIRA_TRACE) {
+                Write-Host ("[trace] {0} model={1} transport={2} {3:N2}s" -f $requestProviderLabel, [string]$script:MODEL, $(if ([bool]$script:EnableStreaming) { 'sse' } else { 'blocking' }), $requestWatch.Elapsed.TotalSeconds) -ForegroundColor DarkGray
             }
 
             if ($null -eq $response) {
@@ -5379,6 +5453,9 @@ while ($true) {
             }
             $script:LastAnswer = [string]$reply
             $script:LastToolRounds = $toolRounds
+            $script:SessionPromptTokens = [int]$script:SessionPromptTokens + [int]$turnPromptTokens
+            $script:SessionCompletionTokens = [int]$script:SessionCompletionTokens + [int]$turnCompletionTokens
+            $script:SessionTurns = [int]$script:SessionTurns + 1
             $modelTurn = @{ role = "model"; parts = @( @{ text = $reply } ) }
             [void]$Contents.Add($modelTurn)
             # Message history repair (Task 8): guarantee every announced tool call has a
