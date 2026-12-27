@@ -107,6 +107,11 @@ $MIRA_GREP_MAX_HITS = 200                   # matching lines returned per grep c
 $MIRA_GLOB_MAX_RESULTS = 200                # paths returned per glob call
 $MIRA_FILE_TOOL_MAX_CHARS = 24000           # character budget shared by the three file tools
 
+# Project instructions: an AGENTS.md found in the working tree is appended to the
+# system instruction, so repo conventions survive across sessions.
+$MIRA_USE_AGENTS_FILE = $true
+$MIRA_AGENTS_MAX_CHARS = 12000              # how much of AGENTS.md to inject
+
 $MIRA_TOOL_MEMORY_MAX_BYTES = 200000        # Tool outputs above this are offloaded to disk; only a summary stays in context
 $MIRA_TOOL_MEMORY_DIR = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'MiraToolMemory'
 
@@ -163,6 +168,33 @@ Use PowerShell syntax, not Bash or CMD syntax. Prefer concise native commands.
 For locating a file and showing it in Explorer, use Get-ChildItem and explorer.exe /select, with a quoted full path.
 Output no Markdown fences, no explanation, and no alternatives unless one command cannot safely express the task.
 "@
+}
+
+# Project instructions (FEAT-J4): look for AGENTS.md from the current directory
+# upwards and fold it into the system instruction. Best effort only - a missing or
+# unreadable file must never stop the CLI from starting.
+$script:GemmaAgentsPath = $null
+if ([bool]$MIRA_USE_AGENTS_FILE) {
+    try {
+        $probe = (Get-Location).ProviderPath
+        for ($depth = 0; $depth -lt 6 -and -not [string]::IsNullOrWhiteSpace($probe); $depth++) {
+            $candidate = Join-Path $probe 'AGENTS.md'
+            if (Test-Path -LiteralPath $candidate -PathType Leaf) { $script:GemmaAgentsPath = $candidate; break }
+            $parent = Split-Path -Parent $probe
+            if ([string]::IsNullOrWhiteSpace($parent) -or $parent -eq $probe) { break }
+            $probe = $parent
+        }
+        if ($script:GemmaAgentsPath) {
+            $agentsText = [IO.File]::ReadAllText($script:GemmaAgentsPath)
+            if ($agentsText.Length -gt [int]$MIRA_AGENTS_MAX_CHARS) {
+                $agentsText = $agentsText.Substring(0, [int]$MIRA_AGENTS_MAX_CHARS) + "`n[... AGENTS.md truncated ...]"
+            }
+            if (-not [string]::IsNullOrWhiteSpace($agentsText)) {
+                $SystemInstruction.parts[0].text += "`n`nPROJECT INSTRUCTIONS ($($script:GemmaAgentsPath)):`n" + $agentsText.Trim()
+                Write-Host "[Instructions] $($script:GemmaAgentsPath)" -ForegroundColor DarkGray
+            }
+        }
+    } catch { }
 }
 
 # ==============================================================================
@@ -4035,7 +4067,14 @@ while ($true) {
         }
         $Contents.Clear()
         foreach ($turn in $loadedTurns) { [void]$Contents.Add($turn) }
-        Write-Host "`n[Session loaded from $fileName -> $($Contents.Count) turn(s)]" -ForegroundColor Green
+        # Repair pairing now, not on the first request: a file written by an older
+        # build can contain orphan functionCall/functionResponse parts.
+        $repairedTurns = 0
+        if (Get-Command Repair-GemmaMessages -ErrorAction SilentlyContinue) {
+            try { $repairedTurns = [int](Repair-GemmaMessages -History $Contents -FromIndex 0) } catch { $repairedTurns = 0 }
+        }
+        $repairNote = if ($repairedTurns -gt 0) { ", repaired $repairedTurns" } else { '' }
+        Write-Host "`n[Session loaded from $fileName -> $($Contents.Count) turn(s)$repairNote]" -ForegroundColor Green
         continue
     }
 
