@@ -166,6 +166,8 @@ function Invoke-GemmaSelfTest {
         Test-One -Name 'Test-GemmaRetryableFailure retries a 503' -Ok $retry503
         Test-One -Name 'Test-GemmaRetryableFailure does not retry an auth failure' -Ok (-not $retry401)
         Test-One -Name 'Test-GemmaRetryableFailure does not retry a cancellation' -Ok (-not $retryCancel)
+        $retryMidStream = [bool](Test-GemmaRetryableFailure -Message 'Antigravity streaming API error: 429 RESOURCE_EXHAUSTED')
+        Test-One -Name 'Test-GemmaRetryableFailure does not retry a mid-stream error' -Ok (-not $retryMidStream)
     } catch {
         Test-One -Name 'Test-GemmaRetryableFailure runs' -Ok $false -Detail $_.Exception.Message
     }

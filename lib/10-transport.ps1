@@ -48,6 +48,11 @@ function Get-GemmaFailureKind {
 # retry and the failure layer cannot drift apart.
 function Test-GemmaRetryableFailure {
     param([string]$Message)
+    if ([string]::IsNullOrWhiteSpace($Message)) { return $false }
+    # A failure raised after chunks were already rendered would duplicate the visible
+    # answer on the retry, so mid-stream errors are final even when the status is one
+    # we normally retry.
+    if ($Message -match '(?i)streaming API error') { return $false }
     $kind = Get-GemmaFailureKind -Message ([string]$Message)
     if ($kind -eq 'rate_limit' -or $kind -eq 'provider' -or $kind -eq 'network') { return $true }
     return $false
