@@ -263,6 +263,35 @@ function Invoke-GemmaSelfTest {
         Test-One -Name 'env override conversion runs' -Ok $false -Detail $_.Exception.Message
     }
 
+    # ---- 8b2. the model catalogue cache round-trips and refuses junk
+    $savedCacheDir = [string]$MIRA_MODEL_CACHE_DIR
+    $tmpCacheDir = Join-Path ([IO.Path]::GetTempPath()) ('gemma_cache_' + [guid]::NewGuid().ToString('N'))
+    try {
+        $MIRA_MODEL_CACHE_DIR = $tmpCacheDir
+        $probeModels = @(
+            [pscustomobject]@{ name = 'models/probe-a'; displayName = 'Probe A' },
+            [pscustomobject]@{ name = 'probe-b'; displayName = 'probe-b' }
+        )
+        $written = [string](Save-GemmaModelCache -Provider 'probe' -Models $probeModels -WebSearchModelIds @('search-1'))
+        Test-One -Name 'model cache writes a file' -Ok (-not [string]::IsNullOrWhiteSpace($written) -and (Test-Path -LiteralPath $written))
+        $back = Read-GemmaModelCache -Provider 'probe'
+        Test-One -Name 'model cache reads the same model names' -Ok ($null -ne $back -and @($back.Models).Count -eq 2 -and [string]$back.Models[0].name -eq 'models/probe-a') -Detail $(if ($back) { [string]@($back.Models).Count } else { 'null' })
+        Test-One -Name 'model cache keeps the grounding probe result' -Ok ($null -ne $back -and @($back.WebSearchModelIds) -contains 'search-1')
+        # A provider name with a path separator must not escape the cache directory.
+        $oddPath = [string](Get-GemmaModelCachePath -Provider 'a/b:c')
+        Test-One -Name 'model cache sanitises the provider name' -Ok ($oddPath -and ($oddPath -notmatch '[\\/]a[\\/]b')) -Detail $oddPath
+        # Junk in the file must read as "no cache", not as an exception.
+        $junkPath = [string](Get-GemmaModelCachePath -Provider 'junk')
+        [IO.File]::WriteAllText($junkPath, 'not json at all', [Text.UTF8Encoding]::new($false))
+        Test-One -Name 'model cache ignores a corrupt file' -Ok ($null -eq (Read-GemmaModelCache -Provider 'junk'))
+        Test-One -Name 'model cache refuses an empty model list' -Ok ($null -eq (Save-GemmaModelCache -Provider 'empty' -Models @()))
+    } catch {
+        Test-One -Name 'model cache round trip runs' -Ok $false -Detail $_.Exception.Message
+    } finally {
+        $MIRA_MODEL_CACHE_DIR = $savedCacheDir
+        try { if (Test-Path -LiteralPath $tmpCacheDir) { Remove-Item -LiteralPath $tmpCacheDir -Recurse -Force } } catch { }
+    }
+
     # ---- 8c. the gate column tells the truth about each mode
     try {
         $savedPermission = [string]$script:ExecutionPermission

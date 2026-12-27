@@ -3,7 +3,7 @@
 # ==============================================================================
 
 
-function Get-GeminiModels {
+function Get-GeminiModelsLive {
     if ($script:Provider -eq 'antigravity') { return Get-AntigravityModels }
     if ($script:Provider -eq 'nvidia') { return Get-GemmaNvidiaModels }
     if ([string]::IsNullOrWhiteSpace($API_KEY)) {
@@ -25,6 +25,120 @@ function Get-GeminiModels {
     } while (-not [string]::IsNullOrWhiteSpace($pageToken))
     return $allModels.ToArray()
 }
+
+# ==============================================================================
+# MODEL CATALOGUE CACHE
+# Asking the provider for its model list costs two round-trips on Antigravity
+# (loadCodeAssist for the project, then fetchAvailableModels) and one on the
+# Gemini API. That is seconds on a loaded machine, for data that changes weekly.
+# Cache it on disk, serve it while fresh, and fall back to the last known list
+# when the network is not there.
+# ==============================================================================
+function Get-GemmaModelCachePath {
+    param([string]$Provider)
+    $dir = [string]$MIRA_MODEL_CACHE_DIR
+    if ([string]::IsNullOrWhiteSpace($dir)) { return $null }
+    try {
+        if (-not (Test-Path -LiteralPath $dir)) { [void](New-Item -ItemType Directory -Path $dir -Force) }
+    } catch { return $null }
+    $safe = ($Provider -replace '[^a-zA-Z0-9_-]', '_')
+    if ([string]::IsNullOrWhiteSpace($safe)) { $safe = 'unknown' }
+    return (Join-Path $dir ('models-' + $safe + '.json'))
+}
+
+function Read-GemmaModelCache {
+    param([string]$Provider)
+    $path = Get-GemmaModelCachePath -Provider $Provider
+    if ([string]::IsNullOrWhiteSpace($path) -or -not (Test-Path -LiteralPath $path)) { return $null }
+    try {
+        $doc = (Get-Content -LiteralPath $path -Raw -Encoding UTF8) | ConvertFrom-Json
+        if ($null -eq $doc -or $null -eq $doc.PSObject.Properties['Models']) { return $null }
+        $savedAt = [datetime]::MinValue
+        try { $savedAt = [datetime]::Parse([string]$doc.SavedAt) } catch { $savedAt = [datetime]::MinValue }
+        $models = New-Object System.Collections.Generic.List[object]
+        foreach ($m in @($doc.Models)) {
+            if ($null -eq $m) { continue }
+            $id = [string]$m.name
+            if ([string]::IsNullOrWhiteSpace($id)) { continue }
+            $display = $id
+            if ($null -ne $m.PSObject.Properties['displayName'] -and -not [string]::IsNullOrWhiteSpace([string]$m.displayName)) { $display = [string]$m.displayName }
+            [void]$models.Add([pscustomobject]@{ name = $id; displayName = $display })
+        }
+        if ($models.Count -eq 0) { return $null }
+        $webSearch = @()
+        if ($null -ne $doc.PSObject.Properties['WebSearchModelIds'] -and $null -ne $doc.WebSearchModelIds) {
+            $webSearch = @($doc.WebSearchModelIds | ForEach-Object { [string]$_ } | Where-Object { $_ })
+        }
+        return [pscustomobject]@{ SavedAt = $savedAt; Models = @($models.ToArray()); WebSearchModelIds = $webSearch; Path = $path }
+    } catch { return $null }
+}
+
+function Save-GemmaModelCache {
+    param([string]$Provider, [object[]]$Models, [string[]]$WebSearchModelIds = @())
+    $path = Get-GemmaModelCachePath -Provider $Provider
+    if ([string]::IsNullOrWhiteSpace($path)) { return $null }
+    try {
+        $normalised = New-Object System.Collections.Generic.List[object]
+        foreach ($m in @($Models)) {
+            if ($null -eq $m) { continue }
+            $id = [string]$m.name
+            if ([string]::IsNullOrWhiteSpace($id)) { continue }
+            $display = $id
+            if ($null -ne $m.PSObject.Properties['displayName'] -and -not [string]::IsNullOrWhiteSpace([string]$m.displayName)) { $display = [string]$m.displayName }
+            [void]$normalised.Add([ordered]@{ name = $id; displayName = $display })
+        }
+        if ($normalised.Count -eq 0) { return $null }
+        $doc = [ordered]@{
+            Version           = 1
+            Provider          = [string]$Provider
+            SavedAt           = (Get-Date).ToString('o')
+            WebSearchModelIds = @($WebSearchModelIds | Where-Object { $_ })
+            Models            = @($normalised.ToArray())
+        }
+        [void](Save-GemmaTextFile -Path $path -Content ($doc | ConvertTo-Json -Depth 6))
+        return $path
+    } catch { return $null }
+}
+
+function Get-GeminiModels {
+    # Cached view over Get-GeminiModelsLive. -Refresh forces a fetch and rewrites the cache.
+    param([switch]$Refresh)
+    $ttlHours = 0
+    try { $ttlHours = [int]$MIRA_MODEL_CACHE_TTL_HOURS } catch { $ttlHours = 0 }
+    $cached = $null
+    if ($ttlHours -gt 0 -and -not $Refresh) {
+        $cached = Read-GemmaModelCache -Provider ([string]$script:Provider)
+        if ($null -ne $cached -and $cached.SavedAt -gt [datetime]::MinValue) {
+            if (((Get-Date) - $cached.SavedAt).TotalHours -lt $ttlHours) {
+                # The grounding/web_search capability probe is part of the cached answer:
+                # restoring it keeps search availability identical to a live fetch.
+                if ([string]$script:Provider -eq 'antigravity' -and @($cached.WebSearchModelIds).Count -gt 0) {
+                    $script:AntigravityWebSearchModelIds = @($cached.WebSearchModelIds)
+                }
+                return $cached.Models
+            }
+        }
+    }
+    $live = $null
+    try {
+        $live = @(Get-GeminiModelsLive)
+    } catch {
+        if ($null -ne $cached -and @($cached.Models).Count -gt 0) {
+            $age = ''
+            if ($cached.SavedAt -gt [datetime]::MinValue) { $age = ' from ' + $cached.SavedAt.ToString('yyyy-MM-dd HH:mm') }
+            Write-Host ('[models] provider list unavailable ({0}); using the cached list{1}' -f $_.Exception.Message, $age) -ForegroundColor DarkYellow
+            return $cached.Models
+        }
+        throw
+    }
+    if ($ttlHours -gt 0 -and @($live).Count -gt 0) {
+        $webIds = @()
+        try { if ($null -ne $script:AntigravityWebSearchModelIds) { $webIds = @($script:AntigravityWebSearchModelIds) } } catch { }
+        [void](Save-GemmaModelCache -Provider ([string]$script:Provider) -Models $live -WebSearchModelIds $webIds)
+    }
+    return $live
+}
+
 
 function Get-GemmaModelProviderAvailable([string]$ProviderName) {
     switch ($ProviderName) {

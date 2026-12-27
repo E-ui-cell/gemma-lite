@@ -49,7 +49,7 @@ $script:GemCommandHelp = [ordered]@{
     )
     'Model'       = @(
         @('.model [provider:]id',   'switch model (aliases and "list" work)'),
-        @('.models',                'provider and model catalogue'),
+        @('.models [refresh]',      'provider and model catalogue (cached)'),
         @('.effort [level]',        'reasoning effort'),
         @('.verbose [on|off]',      'stream reasoning live, show full commands'),
         @('.sse [on|off|status]',   'streaming transport'),

@@ -47,6 +47,14 @@ if ($script:SelfTestRequested) { return }   # -SelfTest: functions only, no loop
 # any invariant that survived the repair now that every module is in scope.
 if ($script:ResumeRestored) { [void](Show-GemmaHistoryProblems -History $script:Contents -Label 'Resume') }
 # ==============================================================================
+# Everything is loaded and the entry hooks have run: this is the moment the user starts waiting
+# for the prompt, so it is the only honest place to stop the boot clock. Reporting from inside a
+# module gave 0 ms for the module share, because the loader had not finished yet.
+try { $script:GemmaBootMs = [int]$script:GemmaBootWatch.Elapsed.TotalMilliseconds } catch { $script:GemmaBootMs = 0 }
+if ([bool]$MIRA_BOOT_TIMING) {
+    Write-Host ("[boot {0} ms | modules {1} ms, {2} file(s)]" -f [int]$script:GemmaBootMs, [int]$script:GemmaLibLoadMs, @($script:GemmaLibModules).Count) -ForegroundColor DarkGray
+}
+
 while ($true) {
     if ($script:OneShotCompleted) { break }
     # Single owner of the interactive input buffer.
@@ -227,10 +235,14 @@ while ($true) {
         continue
     }
 
-    if ($trimmedInput -eq ".models") {
+    if ($trimmedInput -eq ".models" -or $trimmedInput -eq ".models refresh") {
         Write-Host ("`n[Provider] {0}    [Model] {1}" -f [string]$script:Provider, [string]$script:MODEL) -ForegroundColor DarkCyan
+        # '.models' serves the cached catalogue while it is fresh; 'refresh' forces the fetch
+        # (two round-trips on Antigravity, one on the Gemini API) and rewrites the cache.
+        $modelsRefresh = ($trimmedInput -eq ".models refresh")
+        if ($modelsRefresh) { Write-Host '  [refreshing the model list from the provider]' -ForegroundColor DarkGray }
         try {
-            $catalogue = @(Get-GeminiModels)
+            $catalogue = if ($modelsRefresh) { @(Get-GeminiModels -Refresh) } else { @(Get-GeminiModels) }
             if ($catalogue.Count -eq 0) {
                 Write-Host '  (the provider returned no model list)' -ForegroundColor Gray
             } else {

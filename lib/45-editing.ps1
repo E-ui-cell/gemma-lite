@@ -380,12 +380,6 @@ function Repair-GemmaMessages {
 # Short interactive entry points: -p asks Mira; -e generates a command without running it.
 if (-not $script:OneShot) {
     try { Clear-Host } catch {}
-    # Stop the boot clock at the first prompt: everything from process start to here is
-    # what the user waits for on a cold Win7 shell.
-    try { $script:GemmaBootMs = [int]$script:GemmaBootWatch.Elapsed.TotalMilliseconds } catch { $script:GemmaBootMs = 0 }
-    if ([bool]$MIRA_BOOT_TIMING) {
-        Write-Host ("[boot {0} ms | modules {1} ms, {2} file(s)]" -f [int]$script:GemmaBootMs, [int]$script:GemmaLibLoadMs, @($script:GemmaLibModules).Count) -ForegroundColor DarkGray
-    }
     # The full list lives behind .help now; the first screen names what people reach
     # for first and says where the rest is.
     Write-Host ".help for all commands  |  .q quit  |  .stats usage  |  .tools what the model can do  |  .ask / .autopilot permissions`n" -ForegroundColor DarkGray

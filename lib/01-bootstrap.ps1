@@ -30,7 +30,7 @@ $script:LastAnswer = ''
 $script:LastError = ''
 $script:LastFailureKind = ''
 # Bumped whenever behaviour changes, so a run against a stale checkout is obvious.
-$script:GemmaBuildTag = 'r2026-12-27.25'
+$script:GemmaBuildTag = 'r2026-12-27.26'
 $script:LastToolRounds = 0
 $script:LastStarted = Get-Date
 $script:LastExitCode = 0
@@ -139,6 +139,9 @@ $MIRA_GATE_SCREEN_TOOLS = $true             # ask before screen capture / clipbo
 $MIRA_TRACE = $false                        # one line per request: provider, model, transport, seconds
 $MIRA_UNTRUSTED_ENVELOPE = $true            # wrap tool output in untrusted-data markers (SEC-J3)
 $MIRA_INJECTION_WARN = $true                # flag instruction-shaped text inside tool output (SEC-J3)
+$MIRA_MODEL_CACHE_TTL_HOURS = 24             # cache the provider model list on disk; asking Antigravity
+                                             # costs two round-trips. 0 = always fetch
+$MIRA_MODEL_CACHE_DIR = Join-Path (Join-Path $HOME '.gemma') 'cache'
 $MIRA_BOOT_TIMING = $false                  # print one line at startup: total boot ms and the
                                              # time spent parsing lib\ - the cost of anything added
 $MIRA_AUTOPILOT_SCREENSHOT = $true          # autopilot also skips the screenshot prompt; set false to keep
