@@ -2,6 +2,9 @@
 param(
     [Alias('p')][string]$Prompt,
     [Alias('e')][string]$ExplainCommand,
+    # Scriptable one-shot mode: no banner, no colour, one JSON document on stdout
+    # and a real exit code (FEAT-J3).
+    [switch]$Json,
     [Parameter(ValueFromRemainingArguments = $true)][string[]]$RemainingArgs
 )
 
@@ -27,6 +30,25 @@ $script:RemainingCliArgs = @(Get-GemmaCliArgs $RemainingArgs)
 $script:OneShot = [bool](-not [string]::IsNullOrWhiteSpace($Prompt) -or -not [string]::IsNullOrWhiteSpace($ExplainCommand))
 $script:CommandMode = -not [string]::IsNullOrWhiteSpace($ExplainCommand)
 if ($script:CommandMode) { $Prompt = $ExplainCommand }
+$script:JsonOutput = [bool]$Json
+$script:LastAnswer = ''
+$script:LastError = ''
+$script:LastToolRounds = 0
+$script:LastStarted = Get-Date
+$script:LastExitCode = 0
+if ($script:JsonOutput) {
+    # Every human-facing line in this script goes through Write-Host, so shadowing
+    # it is the only reliable way to keep stdout clean for the JSON document.
+    function Write-Host {
+        param([Parameter(ValueFromRemainingArguments = $true)]$Rest)
+    }
+    # -Json only makes sense without an interactive prompt.
+    $script:OneShot = $true
+    if ([string]::IsNullOrWhiteSpace($Prompt)) {
+        [Console]::Out.WriteLine('{"ok":false,"exit_code":2,"error":"-Json requires -p <prompt> or -e <command request>"}')
+        exit 2
+    }
+}
 
 # ==============================================================================
 # WINDOWS POWERSHELL 5.1
@@ -247,6 +269,9 @@ $GeminiSafetySettings = @(
     )
 $script:GoogleSearchGrounding = [bool]$MIRA_DEFAULT_GROUNDING
 $script:EnableStreaming = [bool]$MIRA_ENABLE_STREAMING   # master switch for SSE streaming (Task 1/7)
+# The streamer paints live text through [Console]::Write, which would land in the
+# middle of the JSON document, so -Json always uses the blocking transport.
+if ($script:JsonOutput) { $script:EnableStreaming = $false }
 $script:SseStreamFailedOnce = $false                       # auto-fallback flag (Task 5)
 $script:AgenticWebSearchEnabled = [bool]$MIRA_ENABLE_AGENTIC_WEB_SEARCH
 $script:VerboseOutput = [bool]$MIRA_DEFAULT_VERBOSE
@@ -4756,6 +4781,7 @@ while ($true) {
                     } else {
                         Write-Host "`r$streamError" -ForegroundColor Red
                     }
+                    $script:LastExitCode = 130
                     $toolLoop = $false
                     break
                 }
@@ -5336,10 +5362,10 @@ while ($true) {
                 }
             }
             elseif ($script:CommandMode) {
-                [Console]::Out.WriteLine($reply)
+                if (-not $script:JsonOutput) { [Console]::Out.WriteLine($reply) }
             }
             else {
-                if (-not [string]::IsNullOrWhiteSpace($thoughtDisplay)) {
+                if (-not [string]::IsNullOrWhiteSpace($thoughtDisplay) -and -not $script:JsonOutput) {
                 foreach ($tp in @($thoughtDisplayParts)) { Show-GemmaThoughtTicker -Text ([string]$tp) -Finalize -NewLine }
                 }
                 Write-Host $answerDisplay -ForegroundColor Cyan
@@ -5351,6 +5377,8 @@ while ($true) {
                 Write-Host "[Grounding]" -ForegroundColor DarkGray
                 foreach ($gl in $groundingDisplayLines) { Write-Host $gl -ForegroundColor DarkCyan }
             }
+            $script:LastAnswer = [string]$reply
+            $script:LastToolRounds = $toolRounds
             $modelTurn = @{ role = "model"; parts = @( @{ text = $reply } ) }
             [void]$Contents.Add($modelTurn)
             # Message history repair (Task 8): guarantee every announced tool call has a
@@ -5383,9 +5411,35 @@ while ($true) {
         Write-Host "`n[API Failure]: $errMsg" -ForegroundColor Red
         $failureHint = Get-GemmaFailureHint -Message ([string]$errMsg)
         if ($failureHint) { Write-Host "[Hint] $failureHint" -ForegroundColor Yellow }
+        $script:LastError = [string]$errMsg
+        $script:LastExitCode = 1
         if ($script:OneShot) { $script:OneShotCompleted = $true }
         # Exit only this turn; the interactive CLI remains alive.
     }
+}
+
+# Scriptable contract (FEAT-J3): one JSON document, then a real process exit code.
+if ($script:OneShot) {
+    if ($script:JsonOutput) {
+        $jsonDoc = [ordered]@{
+            ok          = ($script:LastExitCode -eq 0)
+            exit_code   = [int]$script:LastExitCode
+            answer      = [string]$script:LastAnswer
+            error       = $(if ($script:LastError) { [string]$script:LastError } else { $null })
+            mode        = $(if ($script:CommandMode) { 'command' } else { 'prompt' })
+            model       = [string]$script:MODEL
+            provider    = [string]$script:Provider
+            tool_rounds = [int]$script:LastToolRounds
+            seconds     = [Math]::Round(((Get-Date) - $script:LastStarted).TotalSeconds, 2)
+        }
+        try {
+            [Console]::Out.WriteLine(($jsonDoc | ConvertTo-Json -Compress -Depth 5))
+        } catch {
+            [Console]::Out.WriteLine('{"ok":false,"exit_code":1,"error":"failed to serialise the response"}')
+            $script:LastExitCode = 1
+        }
+    }
+    exit ([int]$script:LastExitCode)
 }
 
 
