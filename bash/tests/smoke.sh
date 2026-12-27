@@ -126,15 +126,38 @@ check "the transcript keeps the tool result" grep -q "MARKER-42" "$GEMMA_STATE_D
 out=$(GEMMA_COLOR=0 "$GEMMA" -p "THINK" 2>/dev/null)
 check "reasoning is labelled in words when colour is off" bash -c '[[ "$1" == *"[thoughts] thinking about it"* ]]' _ "$out"
 check "the answer comes before the reasoning" bash -c '[[ "$1" == "answer text"[[:space:]]*"[thoughts]"* ]]' _ "$out"
-check "no escape bytes anywhere with colour off" bash -c '! printf %s "$1" | od -An -c | grep -q "033"' _ "$out"
-check "no escape bytes in a plain answer" bash -c '! printf %s "$1" | od -An -c | grep -q "033"' _ "$("$GEMMA" -p "hi" 2>/dev/null)"
+# grep, not od: od is not in a minimal PATH, and a missing tool inside a negated check
+# passes silently - which is worse than failing, because it looks like coverage.
+check "no escape bytes anywhere with colour off" bash -c '! printf %s "$1" | grep -q $'"'"'\x1b'"'"'' _ "$out"
+check "no escape bytes in a plain answer" bash -c '! printf %s "$1" | grep -q $'"'"'\x1b'"'"'' _ "$("$GEMMA" -p "hi" 2>/dev/null)"
 out=$(GEMMA_COLOR=1 MIRA_SHOW_REASONING=1 "$GEMMA" -p "THINK" 2>/dev/null)
-check "colour on emits the dim sequence" bash -c 'printf %s "$1" | od -An -c | grep -q "033"' _ "$out"
+check "colour on emits the dim sequence" bash -c 'printf %s "$1" | grep -q $'"'"'\x1b'"'"'' _ "$out"
 out=$(MIRA_SHOW_REASONING=0 "$GEMMA" -p "THINK" 2>/dev/null)
 check "reasoning can be switched off" bash -c '[[ "$1" == "answer text" ]]' _ "$out"
 check "windows consoles default to no colour" bash -c '
 out=$(OSTYPE=msys GEMMA_COLOR=auto "$1" -p .color 2>&1)
 [[ $out == *"colour: off"* ]]' _ "$GEMMA"
+
+# ---------------------------------------------------------------- encoding
+# Windows decodes stdio with the locale code page (cp1251 here), which turned a valid
+# emoji into mojibake and a truncated UTF-8 sequence into a lone surrogate that killed
+# json.dump. These checks are that traceback, turned into a test. The assertions live in
+# tests/checks_encoding.py: they are about bytes, and shell quoting was turning them into
+# puzzles.
+CHECKS="$HERE/checks_encoding.py"
+GEMMA_COLOR=0 "$GEMMA" -p "EMOJI" >"$WORK/emoji.out" 2>&1
+check "an emoji in the answer does not crash" "$PY" "$CHECKS" no-traceback "$(cat "$WORK/emoji.out")"
+check "the emoji survives the round trip" "$PY" "$CHECKS" has-emoji "$(cat "$WORK/emoji.out")"
+check "a truncated sequence degrades, it does not crash" "$PY" "$CHECKS" replacement-or-text "$(cat "$WORK/emoji.out")"
+check "the session file is still valid JSON" "$PY" "$CHECKS" session-json "$GEMMA_STATE_DIR/session.json"
+check "the session holds no lone surrogates" "$PY" "$CHECKS" no-surrogates "$GEMMA_STATE_DIR/session.json"
+PYTHONIOENCODING=cp1251 "$GEMMA" -p "EMOJI" >"$WORK/cp1251.out" 2>&1
+check "a cp1251 stdout still gets an answer" "$PY" "$CHECKS" no-traceback "$(cat "$WORK/cp1251.out")"
+# The request body is bytes on the wire: UTF-8 regardless of the console, including when
+# the prompt itself carries the emoji.
+"$GEMMA" -p "EMOJI say \U0001F389 back" >/dev/null 2>&1
+check "the request body is UTF-8, emoji included" "$PY" "$CHECKS" body-utf8-emoji "$GEMMA_STATE_DIR/last_body.json"
+
 
 # ---------------------------------------------------------------- budgets
 check_fails "idle budget is named, not guessed" "idle 1s" \

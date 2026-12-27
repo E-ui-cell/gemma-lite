@@ -51,6 +51,19 @@ Two things were wrong for these, both found by looking at a screenshot rather th
   .color           # what it currently is, and why it might be off
   ```
 
+  Terminals that declare ANSI support are believed: `ConEmuANSI=ON` (ConEmu), `WT_SESSION`
+  (Windows Terminal), `TERM_PROGRAM=mintty`, `ANSICON`. So ConEmu gets colour automatically
+  and a bare Git Bash window does not.
+
+- **The stream was read as text, not as UTF-8 bytes.** `for line in sys.stdin` decodes with
+  the machine's locale — cp1251 on a Russian Windows — so a valid emoji arrived as mojibake
+  (`рџ„`) and a truncated multi-byte sequence arrived as a lone surrogate, which `json.dump`
+  then refused to write: `UnicodeEncodeError: 'utf-8' codec can't encode character '\udc98'`.
+  SSE is UTF-8 by specification, so the reader now iterates `sys.stdin.buffer`, decodes with
+  `errors="replace"`, and writes request bodies and event documents as UTF-8 bytes regardless
+  of the console. `payload.py` scrubs surrogates before any save, and `gemma.sh` exports
+  `PYTHONUTF8=1`. A console that cannot render a character now gets `?` instead of a traceback.
+
 - **Reasoning was streamed to stderr while the answer went to stdout.** On a real pty that
   looks fine. On a console without one the streams interleave mid-word and the answer arrives
   one token per line. The reader now writes one stream, in order: the answer as it arrives,
@@ -117,8 +130,8 @@ blocking answers, the tool loop (the tool result really reaches the provider), t
 repair, the idle budget being named, an exec tool being refused with no terminal — proven
 by the canary file the refused command would have created never appearing.
 
-34 checks in the smoke run (six portability guards, seven rendering checks), 21 in
-`--self-test`,
+41 checks in the smoke run (six portability guards, seven rendering checks, seven encoding
+checks), 21 in `--self-test`,
 no network, no key. The smoke suite also passes with a minimal `PATH` containing only
 bash, curl and python3 plus core utilities — which is the closest thing to a
 Termux boot this sandbox can emulate.

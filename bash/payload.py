@@ -31,7 +31,24 @@ def load(path):
     return data
 
 
+def scrub(value):
+    """Remove surrogates before they reach json.dump.
+
+    A lone surrogate raises UnicodeEncodeError when the file is encoded as UTF-8, which
+    turns "the model said something with an emoji" into a dead session file. Replacing
+    the character is the only honest option; keeping it is not possible.
+    """
+    if isinstance(value, str):
+        return value.encode("utf-8", "replace").decode("utf-8")
+    if isinstance(value, list):
+        return [scrub(item) for item in value]
+    if isinstance(value, dict):
+        return {key: scrub(item) for key, item in value.items()}
+    return value
+
+
 def save(path, data):
+    data = scrub(data)
     directory = os.path.dirname(path)
     if directory:
         os.makedirs(directory, exist_ok=True)
@@ -131,12 +148,17 @@ def cmd_build(args):
         payload["reasoning_effort"] = args.effort
     if args.stream:
         payload["stream_options"] = {"include_usage": True}
-    json.dump(payload, sys.stdout, ensure_ascii=False)
+    # Bytes out, UTF-8, not sys.stdout's opinion of an encoding: this string is the
+    # request body, and a cp1251-encoded body is a 400 from the provider.
+    sys.stdout.buffer.write(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+    sys.stdout.buffer.flush()
 
 
 def cmd_extract(args):
     """Blocking (non-streaming) provider answer -> normalised event document."""
-    raw = sys.stdin.read()
+    # Bytes in, for the same reason: the provider answers in UTF-8 whatever the machine
+    # thinks the console code page is.
+    raw = sys.stdin.buffer.read().decode("utf-8", "replace")
     try:
         data = json.loads(raw)
     except ValueError:
@@ -159,7 +181,8 @@ def cmd_extract(args):
     event["usage"] = data.get("usage") or {}
     if not choices and data.get("error"):
         raise SystemExit("provider error: " + json.dumps(data["error"])[:300])
-    json.dump(event, sys.stdout, ensure_ascii=False)
+    sys.stdout.buffer.write(json.dumps(event, ensure_ascii=False).encode("utf-8"))
+    sys.stdout.buffer.flush()
 
 
 def cmd_repair(args):

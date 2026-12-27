@@ -117,6 +117,22 @@ class Handler(BaseHTTPRequestHandler):
 
         # No has_tool_result guard here: a reasoning turn is not a tool round, and the
         # guard made this branch unreachable once the session already had a tool result.
+        if "EMOJI" in prompt:
+            # Two Windows bugs in one response: a valid emoji (needs UTF-8 all the way to
+            # the session file) and a truncated multi-byte sequence (the byte pair that
+            # used to become a lone surrogate and kill json.dump).
+            if streaming:
+                self._sse_head()
+                self._sse({"choices": [{"index": 0, "delta": {"content": "party \U0001F389 "}}]})
+                self.wfile.write(b'data: {"choices":[{"index":0,"delta":{"content":"broken \xf0\x9f"}}]}\n\n')
+                self._sse({"choices": [{"index": 0, "delta": {"content": "done"}}]})
+                self._sse({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+                return
+            self._json(200, {"choices": [{"finish_reason": "stop", "message": {"content": "party \U0001F389 done"}}]})
+            return
+
         if "THINK" in prompt:
             # A reasoning model: thoughts stream first and are not part of the answer.
             if streaming:

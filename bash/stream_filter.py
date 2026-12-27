@@ -21,6 +21,38 @@ import sys
 DIM = "\033[2m"
 RESET = "\033[0m"
 
+OUT = sys.stdout
+
+
+def emit(text):
+    """Write to stdout without dying on a console that cannot represent a character.
+
+    Windows consoles are the case: Python writes through the locale code page when
+    stdout is not a console handle, and an emoji then raises UnicodeEncodeError in the
+    middle of a stream. A dropped character is a cosmetic problem; a traceback is a
+    dead turn.
+    """
+    if not text:
+        return
+    try:
+        OUT.write(text)
+        OUT.flush()
+    except UnicodeEncodeError:
+        encoding = OUT.encoding or "utf-8"
+        OUT.write(text.encode(encoding, "replace").decode(encoding, "replace"))
+        OUT.flush()
+
+
+def scrub(text):
+    """Make a string writable as UTF-8: surrogates cannot be encoded, ever.
+
+    They arrive when bytes are decoded with the wrong codec - the mojibake in front of
+    a traceback like "рџ" is the same bug seen from the other side.
+    """
+    if not isinstance(text, str):
+        return text
+    return text.encode("utf-8", "replace").decode("utf-8")
+
 
 def as_bool(text):
     return str(text).strip().lower() in ("1", "true", "yes", "on")
@@ -47,9 +79,11 @@ def main(argv):
     saw_any = False
     printed_any = False
 
-    out = sys.stdout
-    for raw in sys.stdin:
-        line = raw.strip()
+    # Iterate BYTES, not text. sys.stdin decodes with the system locale (cp1251 on a
+    # Russian Windows), so UTF-8 SSE payloads became mojibake and lone surrogates. The
+    # wire format is UTF-8; say so here instead of inheriting the machine's opinion.
+    for raw in sys.stdin.buffer:
+        line = raw.decode("utf-8", "replace").strip()
         if not line or line.startswith(":"):
             continue
         payload = line[5:].strip() if line.startswith("data:") else line
@@ -74,8 +108,7 @@ def main(argv):
             if content:
                 text_parts.append(content)
                 if live:
-                    out.write(content)
-                    out.flush()
+                    emit(content)
                     printed_any = True
             for call in delta.get("tool_calls") or []:
                 index = call.get("index", 0)
@@ -91,16 +124,15 @@ def main(argv):
     reasoning_text = "".join(reasoning_parts)
     if show_reasoning and reasoning_text.strip() and live:
         if printed_any:
-            out.write("\n")
+            emit("\n")
         block = reasoning_text.strip()
         if colour:
-            out.write(DIM + block + RESET + "\n")
+            emit(DIM + block + RESET + "\n")
         else:
             # No escape codes to rely on: say what this is, in words.
-            out.write("[thoughts] " + block + "\n")
+            emit("[thoughts] " + block + "\n")
     if printed_any and not text_parts[-1].endswith("\n"):
-        out.write("\n")
-    out.flush()
+        emit("\n")
 
     ordered = []
     for index in sorted(calls):
@@ -114,8 +146,8 @@ def main(argv):
         })
 
     document = {
-        "text": "".join(text_parts),
-        "reasoning": reasoning_text,
+        "text": scrub("".join(text_parts)),
+        "reasoning": scrub(reasoning_text),
         "tool_calls": ordered,
         "finish_reason": finish_reason,
         "usage": usage,

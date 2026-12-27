@@ -54,6 +54,10 @@ TEMPERATURE=${MIRA_TEMPERATURE:-}
 STATE_DIR=${GEMMA_STATE_DIR:-$HOME/.gemma/bash}
 SESSION="$STATE_DIR/session.json"
 
+# Python in UTF-8 mode: one setting that stops the locale from deciding whether a model's
+# answer can be written to disk. Set here rather than in each helper.
+export PYTHONUTF8=1
+
 SYSTEM_PROMPT=${MIRA_SYSTEM_PROMPT:-"You are a careful assistant. Speak short and precise. Use the tools to look at the real files before claiming anything about them; never guess a file's contents."}
 
 # ------------------------------------------------------------------------------
@@ -61,6 +65,20 @@ SYSTEM_PROMPT=${MIRA_SYSTEM_PROMPT:-"You are a careful assistant. Speak short an
 # ------------------------------------------------------------------------------
 GEMMA_COLOR=${GEMMA_COLOR:-auto}
 COLOUR=0
+# Terminals that really do interpret escape sequences, by their own declaration.
+# ConEmu sets ConEmuANSI=ON when its ANSI support is enabled, Windows Terminal sets
+# WT_SESSION, mintty announces itself, ANSICON injects for old conhost.
+terminal_note() {
+    [[ ${ConEmuANSI:-} == ON ]] && { printf 'ConEmu (ANSI on)'; return 0; }
+    [[ -n ${WT_SESSION:-} ]] && { printf 'Windows Terminal'; return 0; }
+    [[ ${TERM_PROGRAM:-} == mintty ]] && { printf 'mintty'; return 0; }
+    [[ -n ${ANSICON:-} ]] && { printf 'ANSICON'; return 0; }
+    printf 'none'
+    return 1
+}
+
+terminal_speaks_ansi() { terminal_note >/dev/null 2>&1; }
+
 set_colours() {
     case $1 in
         on|1|yes|always) COLOUR=1 ;;
@@ -74,8 +92,14 @@ set_colours() {
             COLOUR=0
             if [[ -t 1 && -t 2 && -z ${NO_COLOR:-} && -n ${TERM:-} && ${TERM:-} != dumb ]]; then
                 COLOUR=1
-                case ${OSTYPE:-} in msys*|cygwin*|win32*) COLOUR=0 ;; esac
-                [[ ${OS:-} == Windows_NT ]] && COLOUR=0
+                case ${OSTYPE:-} in
+                    msys*|cygwin*|win32*)
+                        # A Windows console may not process ANSI - but these terminals do,
+                        # and they say so. Ask them instead of refusing colour wholesale.
+                        if terminal_speaks_ansi; then COLOUR=1; else COLOUR=0; fi
+                        ;;
+                esac
+                [[ ${OS:-} == Windows_NT ]] && { terminal_speaks_ansi || COLOUR=0; }
             fi
             ;;
     esac
@@ -144,13 +168,16 @@ need_tools() {
 
 # Read a field out of a JSON object held in a shell variable.
 jget() {
-    "$PY" -c 'import json,sys
+    "$PY" -c 'import sys
+def _emit(*a, **k):
+    sys.stdout.buffer.write(("".join(str(x) for x in a) + k.get("end", chr(10))).encode("utf-8", "replace"))
+import json,sys
 try:
     d=json.loads(sys.argv[1])
 except ValueError:
     d={}
 v=d.get(sys.argv[2], sys.argv[3] if len(sys.argv)>3 else "")
-print("" if v is None else v)' "$1" "$2" "${3:-}"
+_emit("" if v is None else v)' "$1" "$2" "${3:-}"
 }
 
 # Write a field out byte-exact (no trailing-newline stripping) to a file.
@@ -252,40 +279,52 @@ c_models() {
     local ttl=${MIRA_MODEL_CACHE_TTL_HOURS:-24}
     local age=-1
     if [[ -f $cache ]]; then
-        age=$("$PY" -c 'import json,sys,time
+        age=$("$PY" -c 'import sys
+def _emit(*a, **k):
+    sys.stdout.buffer.write(("".join(str(x) for x in a) + k.get("end", chr(10))).encode("utf-8", "replace"))
+import json,sys,time
 try:
     d=json.load(open(sys.argv[1]))
 except Exception:
     sys.exit(0)
 saved=int(d.get("saved_at") or 0)
-print(int(time.time())-saved if saved else -1)' "$cache" 2>/dev/null) || age=-1
+_emit(int(time.time())-saved if saved else -1)' "$cache" 2>/dev/null) || age=-1
     fi
     if [[ $age =~ ^[0-9]+$ ]] && (( ttl > 0 && age < ttl * 3600 )); then
         dim "[models] cached, ${age}s old (\$MIRA_MODEL_CACHE_TTL_HOURS=${ttl})"
-        "$PY" -c 'import json,sys
+        "$PY" -c 'import sys
+def _emit(*a, **k):
+    sys.stdout.buffer.write(("".join(str(x) for x in a) + k.get("end", chr(10))).encode("utf-8", "replace"))
+import json,sys
 d=json.load(open(sys.argv[1]))
-print("\n".join(m.get("id","") for m in d.get("models") or []))' "$cache"
+_emit("\n".join(m.get("id","") for m in d.get("models") or []))' "$cache"
         return 0
     fi
     local body
     body=$(api_get "/models") || { fail "[models] the provider did not answer"; return 1; }
     mkdir -p -- "$STATE_DIR" 2>/dev/null
-    printf '%s' "$body" | "$PY" -c '
+    printf '%s' "$body" | "$PY" -c 'import sys
+def _emit(*a, **k):
+    sys.stdout.buffer.write(("".join(str(x) for x in a) + k.get("end", chr(10))).encode("utf-8", "replace"))
+
 import json,sys,time
 raw=sys.stdin.read()
 try: d=json.loads(raw)
 except ValueError: sys.exit("[models] the provider answered, but not with JSON")
 data=d.get("data") or d.get("models") or []
 json.dump({"saved_at": int(time.time()), "models": data}, open(sys.argv[1],"w"))
-print("\n".join(m.get("id","") for m in data))' "$cache"
+_emit("\n".join(m.get("id","") for m in data))' "$cache"
 }
 
 c_tools() {
     local specs
-    specs=$("$PY" -c 'import json,sys
+    specs=$("$PY" -c 'import sys
+def _emit(*a, **k):
+    sys.stdout.buffer.write(("".join(str(x) for x in a) + k.get("end", chr(10))).encode("utf-8", "replace"))
+import json,sys
 for s in json.load(open(sys.argv[1])):
     f=s["function"]
-    print("  %-20s %s" % (f["name"], f.get("description","").split(".")[0]))' "$TOOL_SPECS")
+    _emit("  %-20s %s" % (f["name"], f.get("description","").split(".")[0]))' "$TOOL_SPECS")
     printf '\n%s\n' "$specs"
 }
 
@@ -350,7 +389,8 @@ c_doctor() {
         printf '  writable   : NO - set GEMMA_STATE_DIR to a directory you own\n'
         problems=1
     fi
-    printf '  colour     : %s (%s; .color on|off)\n' "$([[ $COLOUR == 1 ]] && echo on || echo off)" "$GEMMA_COLOR"
+    printf '  term       : %s\n' "$(terminal_note || true)"
+    printf '  colour     : %s (mode %s; .color on|off)\n' "$([[ $COLOUR == 1 ]] && echo on || echo off)" "$GEMMA_COLOR"
     printf '  provider   : %s\n' "$PROVIDER"
     printf '  api base   : %s\n' "$(api_base || echo '(unset)')"
     local key source="none"
@@ -393,12 +433,15 @@ c_debug() {
 
 c_retry() {
     local last
-    last=$("$PY" -c 'import json,sys
+    last=$("$PY" -c 'import sys
+def _emit(*a, **k):
+    sys.stdout.buffer.write(("".join(str(x) for x in a) + k.get("end", chr(10))).encode("utf-8", "replace"))
+import json,sys
 d=json.load(open(sys.argv[1]))
 for m in reversed(d.get("messages",[])):
     if m.get("role")=="user":
         c=m.get("content") or ""
-        print(c if isinstance(c,str) else "")
+        _emit(c if isinstance(c,str) else "")
         break' "$SESSION")
     if [[ -z $last ]]; then die ".retry: nothing to resend"; fi
     dim "[retry] resending the previous request"
@@ -466,8 +509,11 @@ t_read_files() {
             out+="error: no such file"
         fi
         out+=$'\n'
-    done < <("$PY" -c 'import json,sys
-print("\n".join(json.loads(sys.argv[1]).get("paths") or []))' "$args")
+    done < <("$PY" -c 'import sys
+def _emit(*a, **k):
+    sys.stdout.buffer.write(("".join(str(x) for x in a) + k.get("end", chr(10))).encode("utf-8", "replace"))
+import json,sys
+_emit("\n".join(json.loads(sys.argv[1]).get("paths") or []))' "$args")
     printf '%s' "$out" | head -c "$TOOL_OUTPUT_MAX"
 }
 
@@ -700,28 +746,37 @@ blocking_call() {
 
 # --- event document helpers
 ev_get() {
-    "$PY" -c 'import json,sys
+    "$PY" -c 'import sys
+def _emit(*a, **k):
+    sys.stdout.buffer.write(("".join(str(x) for x in a) + k.get("end", chr(10))).encode("utf-8", "replace"))
+import json,sys
 d=json.load(open(sys.argv[1]))
-print(d.get(sys.argv[2]) or "")' "$1" "$2"
+_emit(d.get(sys.argv[2]) or "")' "$1" "$2"
 }
 
 ev_calls_tsv() {
-    "$PY" -c 'import json,sys
+    "$PY" -c 'import sys
+def _emit(*a, **k):
+    sys.stdout.buffer.write(("".join(str(x) for x in a) + k.get("end", chr(10))).encode("utf-8", "replace"))
+import json,sys
 d=json.load(open(sys.argv[1]))
 for c in d.get("tool_calls") or []:
     a=c.get("arguments")
     a=a if isinstance(a,str) else json.dumps(a)
-    print("%s\t%s\t%s" % (c.get("id",""), c.get("name",""), a.replace("\n"," ")))' "$1"
+    _emit("%s\t%s\t%s" % (c.get("id",""), c.get("name",""), a.replace("\n"," ")))' "$1"
 }
 
 ev_calls_openai() {
-    "$PY" -c 'import json,sys
+    "$PY" -c 'import sys
+def _emit(*a, **k):
+    sys.stdout.buffer.write(("".join(str(x) for x in a) + k.get("end", chr(10))).encode("utf-8", "replace"))
+import json,sys
 d=json.load(open(sys.argv[1]))
 out=[]
 for c in d.get("tool_calls") or []:
     a=c.get("arguments")
     out.append({"id":c.get("id",""),"type":"function","function":{"name":c.get("name",""),"arguments":a if isinstance(a,str) else json.dumps(a)}})
-print(json.dumps(out))' "$1"
+_emit(json.dumps(out))' "$1"
 }
 
 # ------------------------------------------------------------------------------
