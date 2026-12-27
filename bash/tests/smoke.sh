@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+# Smoke tests for the bash port. This is the half of the project that can be
+# tested anywhere: no Windows, no API key, no network - a fake provider on
+# 127.0.0.1 answers deterministically, so a failure means the CLI is wrong, not
+# that a model had a bad day.
+set -uo pipefail
+
+HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+ROOT=$(cd -- "$HERE/.." && pwd)
+GEMMA="$ROOT/gemma.sh"
+PY=${GEMMA_PYTHON:-python3}
+PORT=${SMOKE_PORT:-8765}
+
+pass=0
+failed=0
+check() {
+    local name=$1
+    shift
+    if "$@" >/dev/null 2>&1; then
+        printf '  ok    %s\n' "$name"
+        pass=$((pass + 1))
+    else
+        printf '  FAIL  %s\n' "$name"
+        failed=$((failed + 1))
+    fi
+}
+check_out() { # name expected_substring command...
+    local name=$1 want=$2
+    shift 2
+    local out
+    out=$("$@" 2>&1)
+    if [[ $out == *"$want"* ]]; then
+        printf '  ok    %s\n' "$name"
+        pass=$((pass + 1))
+    else
+        printf '  FAIL  %s\n' "$name"
+        printf '        wanted %q in: %s\n' "$want" "${out:0:400}"
+        failed=$((failed + 1))
+    fi
+}
+check_fails() { # name expected_substring command...
+    local name=$1 want=$2
+    shift 2
+    local out rc
+    out=$("$@" 2>&1)
+    rc=$?
+    if (( rc != 0 )) && [[ $out == *"$want"* ]]; then
+        printf '  ok    %s\n' "$name"
+        pass=$((pass + 1))
+    else
+        printf '  FAIL  %s (rc=%d)\n' "$name" "$rc"
+        printf '        wanted %q in: %s\n' "$want" "${out:0:400}"
+        failed=$((failed + 1))
+    fi
+}
+
+WORK=$(mktemp -d)
+LOG="$WORK/requests.jsonl"
+cleanup() {
+    [[ -n ${SERVER_PID:-} ]] && kill "$SERVER_PID" 2>/dev/null
+    rm -rf "$WORK"
+}
+trap cleanup EXIT
+
+printf '\ngemma.sh smoke tests\n'
+
+# ---------------------------------------------------------------- static
+check "bash syntax" bash -n "$GEMMA"
+check "python payload compiles" "$PY" -m py_compile "$ROOT/payload.py"
+check "python stream filter compiles" "$PY" -m py_compile "$ROOT/stream_filter.py"
+check "tool specs parse" "$PY" -m json.tool "$ROOT/tool_specs.json"
+
+export GEMMA_STATE_DIR="$WORK/state"
+mkdir -p "$GEMMA_STATE_DIR"
+
+check_out "self test passes" "0 failed" "$GEMMA" --self-test
+check_out "help lists the command table" ".tool" "$GEMMA" --help
+
+# ---------------------------------------------------------------- mock provider
+"$PY" "$HERE/mock_server.py" --port "$PORT" --request-log "$LOG" >"$WORK/server.log" 2>&1 &
+SERVER_PID=$!
+for _ in $(seq 1 50); do
+    if curl -sS --max-time 1 "http://127.0.0.1:$PORT/v1/health" >/dev/null 2>&1; then break; fi
+    sleep 0.1
+done
+
+export MIRA_API_BASE="http://127.0.0.1:$PORT/v1"
+export MIRA_API_KEY="test-key"
+export MIRA_DEFAULT_MODEL="mock/model-a"
+
+# ---------------------------------------------------------------- payload
+check_out "dry run prints a request" '"model": "mock/model-a"' "$GEMMA" -p "hi" --dry-run
+check_out "dry run includes the tools" '"read_file"' "$GEMMA" -p "hi" --dry-run
+
+# ---------------------------------------------------------------- streaming
+out=$("$GEMMA" -p "hi" 2>/dev/null)
+check "streaming answer arrives" test "$out" = "hello world"
+check "the answer is in the session" grep -q "hello world" "$GEMMA_STATE_DIR/session.json"
+
+# ---------------------------------------------------------------- blocking
+out=$(MIRA_ENABLE_STREAMING=0 "$GEMMA" -p "hi" 2>/dev/null)
+check "blocking answer arrives" test "$out" = "hello world"
+
+# ---------------------------------------------------------------- tool loop
+printf 'MARKER-42\n' > "$WORK/target.txt"
+: > "$LOG"
+out=$("$GEMMA" -p "TOOLCALL $WORK/target.txt" 2>&1)
+check "tool loop ends with the model's answer" test "${out: -8}" = "all done"
+check "the tool result reached the provider" grep -q "MARKER-42" "$LOG"
+check "the transcript keeps the tool result" grep -q "MARKER-42" "$GEMMA_STATE_DIR/session.json"
+
+# ---------------------------------------------------------------- budgets
+check_fails "idle budget is named, not guessed" "idle 1s" \
+    env MIRA_STREAM_IDLE_SEC=1 "$GEMMA" -p "SILENT"
+rm -rf "$WORK/state2"
+CANARY="$WORK/canary-should-not-exist"
+check_out "an exec tool with no terminal is refused" "no terminal to ask" \
+    env GEMMA_STATE_DIR="$WORK/state2" "$GEMMA" -p "TOOLCALL-SHELL touch $CANARY" < /dev/null
+# The command that was refused would have created this file. Its absence is the
+# only proof that matters: the refusal reached the model, but the shell never ran.
+check "the refused command did not run" test ! -e "$CANARY"
+check "the refusal reached the model" grep -q "no terminal to ask" "$WORK/state2/session.json"
+
+check_out ".stats reports the session" "turns:" "$GEMMA" -p ".stats"
+check_out ".models reads the provider list" "mock/model-b" "$GEMMA" -p ".models"
+check_out "an unknown command is refused" "unknown command" "$GEMMA" -p ".nope"
+
+printf '\n%d passed, %d failed\n\n' "$pass" "$failed"
+(( failed == 0 ))
