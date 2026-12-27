@@ -155,6 +155,7 @@ $MIRA_COMPACTION_STUB_MIN_CHARS = 2000      # older tool results bigger than thi
 $MIRA_MEDIA_DEDUPE = $true                  # send one copy of an identical inline image (SESS-J5)
 $MIRA_CACHE_DISCIPLINE = $true              # warn when the request prefix changes (prompt cache miss, AGE-J7)
 $MIRA_BATCH_MAX_ITEMS = 12                  # read_files / run_commands items per call (AGE-J5)
+$MIRA_STATS_WARN_SHARE = 40                  # warn in .stats when tool output is this % of the prompt tokens (AGE-J10)
 $MIRA_CONFIG_FILE = $(if ($env:GEMMA_CONFIG) { $env:GEMMA_CONFIG } else { Join-Path (Join-Path $HOME '.gemma') 'config.json' })
 $MIRA_SESSIONS_DIR = Join-Path (Join-Path $HOME '.gemma') 'sessions'
 $MIRA_AUTOSAVE = $true                      # save the conversation after every completed turn
@@ -3563,7 +3564,7 @@ $script:MiraHistoryMax = $MIRA_MAX_HISTORY
 # Mira owns the console input buffer through Read-GemLineFallback.
 $script:UsePSReadLine = $false
 
-$script:GemCommands = @('.q','.clear','.diff','.file','.text','.save','.undo','.tools','.retry','.last','.copy','.usage','.plan','.models','.sessions','.exportsession','.loadsession','.shot','.model','.effort','.verbose','.sse','.auth','.grounding','.ask','.autopilot','.readonly','.skills','.skill')
+$script:GemCommands = @('.q','.clear','.diff','.file','.text','.save','.undo','.tools','.retry','.edit','.last','.copy','.usage','.stats','.plan','.models','.sessions','.exportsession','.loadsession','.shot','.model','.effort','.verbose','.sse','.auth','.grounding','.ask','.autopilot','.readonly','.skills','.skill')
 
 function Get-GemCommands([string]$p) {
     @(
@@ -4415,7 +4416,7 @@ function Repair-GemmaMessages {
 # Short interactive entry points: -p asks Mira; -e generates a command without running it.
 if (-not $script:OneShot) {
     try { Clear-Host } catch {}
-    Write-Host "Commands: '.q' | '.clear' | '.save' | '.undo' | '.tools' | '.retry' | '.last' | '.copy' | '.usage' | '.plan' | '.models' | '.sessions' | '.exportsession' | '.loadsession' | '.diff' | '.text' | '.file' | '.shot' | '.model [provider:model-id]' | '.effort' | '.verbose' | '.sse' | '.auth' | '.grounding' | '.ask' | '.autopilot' | '.readonly [on|off]' | '.skills' | '.skill <name>' | '!<cmd>' | '-p <request>' | '-e <command request>'`n" -ForegroundColor DarkGray
+    Write-Host "Commands: '.q' | '.clear' | '.save' | '.undo' | '.tools' | '.retry' | '.last' | '.copy' | '.usage' | '.plan' | '.models' | '.stats' | '.edit' | '.sessions' | '.exportsession' | '.loadsession' | '.diff' | '.text' | '.file' | '.shot' | '.model [provider:model-id]' | '.effort' | '.verbose' | '.sse' | '.auth' | '.grounding' | '.ask' | '.autopilot' | '.readonly [on|off]' | '.skills' | '.skill <name>' | '!<cmd>' | '-p <request>' | '-e <command request>'`n" -ForegroundColor DarkGray
 }
 
 # ==============================================================================
@@ -4625,6 +4626,67 @@ while ($true) {
             }
         } catch {
             Write-Host ("  could not list models: {0}" -f $_.Exception.Message) -ForegroundColor Yellow
+        }
+        continue
+    }
+
+    if ($trimmedInput -eq ".stats") {
+        if ($null -eq $script:GemmaTurnStats -or $script:GemmaTurnStats.Count -eq 0) {
+            Write-Host "`n[No turns recorded yet in this session]" -ForegroundColor Yellow
+            continue
+        }
+        Write-Host "`n[Efficiency]" -ForegroundColor DarkCyan
+        Write-Host ("  {0,4} {1,6} {2,8} {3,10} {4,6} {5,9} {6,8}" -f 'turn', 'rounds', 'prompt', 'completion', 'tools', 'tool KB', 'sec') -ForegroundColor DarkGray
+        $sumPrompt = 0; $sumCompletion = 0; $sumTool = 0; $sumSeconds = 0.0; $sumRounds = 0
+        foreach ($st in $script:GemmaTurnStats) {
+            Write-Host ("  {0,4} {1,6} {2,8} {3,10} {4,6} {5,9:N1} {6,8:N1}" -f $st.Turn, $st.Rounds, $st.Prompt, $st.Completion, $st.ToolCalls, ($st.ToolBytes / 1KB), $st.Seconds) -ForegroundColor Gray
+            $sumPrompt += [int]$st.Prompt; $sumCompletion += [int]$st.Completion; $sumTool += [int]$st.ToolBytes; $sumSeconds += [double]$st.Seconds; $sumRounds += [int]$st.Rounds
+        }
+        Write-Host ("  {0,4} {1,6} {2,8} {3,10}" -f 'tot', $sumRounds, $sumPrompt, $sumCompletion) -ForegroundColor Green
+        $estTokens = [int]($sumTool / 4)
+        Write-Host ("  tool output total: {0:N0} KB (~{1:N0} tokens), wall time {2:N1}s" -f ($sumTool / 1KB), $estTokens, $sumSeconds) -ForegroundColor DarkGray
+        if ($sumPrompt -gt 0 -and $estTokens -gt 0) {
+            $share = [Math]::Round((100.0 * $estTokens) / $sumPrompt, 1)
+            if ($share -ge [double]$MIRA_STATS_WARN_SHARE) {
+                Write-Host ("  [warning] tool output is ~{0}% of all prompt tokens. Narrow the commands, read fewer lines, or lower `$MIRA_TOOL_OUTPUT_MAX_CHARS." -f $share) -ForegroundColor Yellow
+            } else {
+                Write-Host ("  tool output share of prompt tokens: ~{0}%" -f $share) -ForegroundColor DarkGray
+            }
+        }
+        continue
+    }
+
+    if ($trimmedInput -eq ".edit") {
+        if ([string]::IsNullOrWhiteSpace([string]$script:LastUserInput)) {
+            Write-Host "`n[Nothing to edit yet in this session]" -ForegroundColor Yellow
+            continue
+        }
+        $editFile = Join-Path ([IO.Path]::GetTempPath()) ('gemma_edit_' + [guid]::NewGuid().ToString('N') + '.txt')
+        try {
+            [IO.File]::WriteAllText($editFile, [string]$script:LastUserInput, (New-Object System.Text.UTF8Encoding($false)))
+            $editor = [string]$env:EDITOR
+            if ([string]::IsNullOrWhiteSpace($editor)) { $editor = [string]$env:VISUAL }
+            if ([string]::IsNullOrWhiteSpace($editor)) { $editor = 'notepad.exe' }
+            Write-Host ("`n[Opening {0} - save and close it to send the edit]" -f $editor) -ForegroundColor DarkCyan
+            try {
+                $proc = Start-Process -FilePath $editor -ArgumentList ('"' + $editFile + '"') -PassThru -Wait -ErrorAction Stop
+            } catch {
+                Write-Host ("[Could not start the editor '{0}': {1}]" -f $editor, $_.Exception.Message) -ForegroundColor Red
+                continue
+            }
+            $edited = [IO.File]::ReadAllText($editFile)
+            if ([string]::IsNullOrWhiteSpace($edited)) {
+                Write-Host "[Edit was empty - nothing queued]" -ForegroundColor Yellow
+            } elseif ($edited.Trim() -eq ([string]$script:LastUserInput).Trim()) {
+                Write-Host "[Unchanged - nothing queued]" -ForegroundColor Yellow
+            } else {
+                $script:PendingInput = $edited.Trim()
+                Write-Host "[Edited request queued]" -ForegroundColor Green
+            }
+        } catch {
+            Write-Host ("[Edit failed: {0}]" -f $_.Exception.Message) -ForegroundColor Red
+        } finally {
+            try { if (Test-Path -LiteralPath $editFile) { Remove-Item -LiteralPath $editFile -Force } } catch { }
         }
         continue
     }
@@ -5196,6 +5258,8 @@ public static class GemmaNativeWindowsDpi {
     $script:SessionCompletionTokens = [int]$script:SessionCompletionTokens
     $script:SessionTurns = [int]$script:SessionTurns
     $script:GemmaToolSignatures = @{}
+    $script:TurnToolCalls = 0
+    $script:TurnToolOutputBytes = 0
     $turnPromptTokens = 0
     $turnCompletionTokens = 0
 
@@ -5640,6 +5704,10 @@ public static class GemmaNativeWindowsDpi {
             if ($null -ne $response.usageMetadata -and $null -ne $response.usageMetadata.promptTokenCount) {
                 $script:LastPromptTokens = [int]$response.usageMetadata.promptTokenCount
             }
+            # Cached prompt tokens (provider prompt cache hits) feed .stats.
+            if ($null -ne $response.usageMetadata -and $null -ne $response.usageMetadata.cachedContentTokenCount) {
+                $script:LastCachedTokens = [int]$response.usageMetadata.cachedContentTokenCount
+            }
 
             # Gemini usageMetadata is present on both Gemini API and
             # Antigravity responses. Accumulate each model/tool round.
@@ -5899,6 +5967,14 @@ public static class GemmaNativeWindowsDpi {
 
                     # AGE-J4 intake caps, then SEC-J3 envelope: size first (so the caps
                     # see the raw text), markers second (so they always survive).
+                    $script:TurnToolCalls = [int]$script:TurnToolCalls + 1
+                    try {
+                        $measured = $null
+                        if ($toolResult -is [System.Collections.IDictionary]) { $measured = $toolResult['output'] }
+                        elseif ($null -ne $toolResult) { $measured = $toolResult.output }
+                        if ($null -ne $measured) { $script:TurnToolOutputBytes = [int]$script:TurnToolOutputBytes + ([string]$measured).Length }
+                    } catch { }
+
                     if (Get-Command Limit-GemmaToolText -ErrorAction SilentlyContinue) {
                         foreach ($capKey in @('output', 'result', 'text')) {
                             $capValue = $null
@@ -6070,6 +6146,23 @@ public static class GemmaNativeWindowsDpi {
             $script:SessionPromptTokens = [int]$script:SessionPromptTokens + [int]$turnPromptTokens
             $script:SessionCompletionTokens = [int]$script:SessionCompletionTokens + [int]$turnCompletionTokens
             $script:SessionTurns = [int]$script:SessionTurns + 1
+            # AGE-J10 telemetry: one record per turn, in memory only.
+            try {
+                $turnSeconds = 0
+                if ($null -ne $turnStopwatch) { $turnSeconds = [Math]::Round($turnStopwatch.Elapsed.TotalSeconds, 2) }
+                if ($null -eq $script:GemmaTurnStats) { $script:GemmaTurnStats = New-Object System.Collections.ArrayList }
+                [void]$script:GemmaTurnStats.Add([pscustomobject]@{
+                    Turn       = [int]$script:SessionTurns
+                    Rounds     = [int]$toolRounds
+                    Prompt     = [int]$turnPromptTokens
+                    Completion = [int]$turnCompletionTokens
+                    ToolCalls  = [int]$script:TurnToolCalls
+                    ToolBytes  = [int]$script:TurnToolOutputBytes
+                    Seconds    = $turnSeconds
+                    Cached     = [int]$script:LastCachedTokens
+                })
+                if ($script:GemmaTurnStats.Count -gt 50) { $script:GemmaTurnStats.RemoveAt(0) }
+            } catch { }
             if ([bool]$MIRA_AUTOSAVE) {
                 try {
                     if (Get-Command Save-GemmaSession -ErrorAction SilentlyContinue) {
