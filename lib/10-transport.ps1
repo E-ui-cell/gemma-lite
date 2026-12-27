@@ -44,6 +44,41 @@ function Get-GemmaFailureKind {
 
 # Print a failure once, labelled and with the matching hint. Returns the kind so
 # callers (the -Json contract) can report it as data too.
+# Same set the blocking path treats as transient. Kept in one place so the stream
+# retry and the failure layer cannot drift apart.
+function Test-GemmaRetryableFailure {
+    param([string]$Message)
+    $kind = Get-GemmaFailureKind -Message ([string]$Message)
+    if ($kind -eq 'rate_limit' -or $kind -eq 'provider' -or $kind -eq 'network') { return $true }
+    return $false
+}
+
+# Retry a whole streaming attempt. Only transient failures qualify: a timeout or a
+# cancelled request means the socket was already aborted and re-sending would pay
+# for the same silence twice.
+function Invoke-GemmaStreamRetry {
+    param([scriptblock]$Action, [string]$Label = 'stream')
+    $attempts = [int]$MIRA_STREAM_RETRY_ATTEMPTS
+    if ($attempts -lt 1) { $attempts = 1 }
+    $lastError = $null
+    for ($a = 0; $a -lt $attempts; $a++) {
+        try {
+            return (& $Action)
+        } catch {
+            $msg = [string]$_.Exception.Message
+            $lastError = $msg
+            if ($msg -match 'GEMMA_CANCEL_REQUEST' -or $msg -match '^Stream timeout:') { throw }
+            if (-not (Test-GemmaRetryableFailure -Message $msg) -or $a -ge ($attempts - 1)) { throw }
+            $delayMs = [int]$MIRA_STREAM_RETRY_BASE_MS * [int][Math]::Pow(2, $a)
+            if ($delayMs -gt 30000) { $delayMs = 30000 }
+            if ($delayMs -lt 250) { $delayMs = 250 }
+            Write-Host ("  [{0}: {1}] retrying in {2:N1}s (attempt {3} of {4})" -f $Label, (Get-GemmaFailureKind -Message $msg), ($delayMs / 1000.0), ($a + 2), $attempts) -ForegroundColor DarkYellow
+            Start-Sleep -Milliseconds $delayMs
+        }
+    }
+    throw $lastError
+}
+
 function Write-GemmaFailure {
     param([string]$Message, [string]$Label = 'Failure', [string]$Prefix = '')
     $kind = Get-GemmaFailureKind -Message ([string]$Message)

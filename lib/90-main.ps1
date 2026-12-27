@@ -1117,10 +1117,14 @@ public static class GemmaNativeWindowsDpi {
                     # The Gemini API key provider uses the same Gemini-shaped streamer
                     # against generativelanguage.googleapis.com:streamGenerateContent?alt=sse.
                     $agyStreamUrl = $url -replace ':generateContent$', ':streamGenerateContent?alt=sse'
-                    $streamCandidate = Invoke-GemmaAntigravityStream -Url $agyStreamUrl -Headers $requestHeaders -BodyBytes $utf8Bytes
+                    $streamCandidate = Invoke-GemmaStreamRetry -Label 'stream' -Action {
+                        Invoke-GemmaAntigravityStream -Url $agyStreamUrl -Headers $requestHeaders -BodyBytes $utf8Bytes
+                    }
                     $streamedAnswer = [string]$streamCandidate.answerText
                 } else {
-                    $streamCandidate = Invoke-GemmaSseStream -Url $url -Headers $requestHeaders -BodyBytes $utf8Bytes
+                    $streamCandidate = Invoke-GemmaStreamRetry -Label 'stream' -Action {
+                        Invoke-GemmaSseStream -Url $url -Headers $requestHeaders -BodyBytes $utf8Bytes
+                    }
                     $streamedAnswer = [string]$streamCandidate.choices[0].message.content
                 }
                 if ([string]::IsNullOrWhiteSpace($streamedAnswer) -and [string]::IsNullOrWhiteSpace([string]$streamCandidate.thoughtText)) {

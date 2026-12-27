@@ -145,6 +145,20 @@ function Invoke-GemmaSelfTest {
         Test-One -Name 'Get-GemmaFailureKind runs' -Ok $false -Detail $_.Exception.Message
     }
 
+    # ---- 7b. transient-vs-final classification (drives the stream retry)
+    try {
+        $retry429 = [bool](Test-GemmaRetryableFailure -Message '429 RESOURCE_EXHAUSTED: rate limited')
+        $retry503 = [bool](Test-GemmaRetryableFailure -Message 'HTTP 503 UNAVAILABLE: overloaded')
+        $retry401 = [bool](Test-GemmaRetryableFailure -Message 'HTTP 401 UNAUTHENTICATED: bad token')
+        $retryCancel = [bool](Test-GemmaRetryableFailure -Message 'GEMMA_CANCEL_REQUEST')
+        Test-One -Name 'Test-GemmaRetryableFailure retries a 429' -Ok $retry429
+        Test-One -Name 'Test-GemmaRetryableFailure retries a 503' -Ok $retry503
+        Test-One -Name 'Test-GemmaRetryableFailure does not retry an auth failure' -Ok (-not $retry401)
+        Test-One -Name 'Test-GemmaRetryableFailure does not retry a cancellation' -Ok (-not $retryCancel)
+    } catch {
+        Test-One -Name 'Test-GemmaRetryableFailure runs' -Ok $false -Detail $_.Exception.Message
+    }
+
     # ---- 8. tool registry and policy wiring
     try {
         $specCount = $script:GemmaToolSpec.Count
