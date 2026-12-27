@@ -1099,6 +1099,18 @@ public static class GemmaNativeWindowsDpi {
             } catch { $dryToolsLen = 0 }
             $dryOtherLen = [Math]::Max(0, $jsonPayload.Length - $drySystemLen - $dryToolsLen)
             Write-Host ("  split    : system {0:N1} KB | tools {1:N1} KB | conversation {2:N1} KB" -f ($drySystemLen / 1KB), ($dryToolsLen / 1KB), ($dryOtherLen / 1KB)) -ForegroundColor Gray
+            # Rough capacity check: 4 chars per token over the serialised request, the
+            # same rule the compaction budget uses, so the numbers are comparable.
+            $dryEstTokens = [int]($jsonPayload.Length / 4)
+            $dryBudget = [int]$MIRA_CONTEXT_TOKEN_BUDGET
+            if ($dryBudget -gt 0) {
+                $dryPct = [Math]::Round((100.0 * $dryEstTokens) / $dryBudget, 1)
+                $dryColour = 'Gray'
+                if ($dryPct -ge 80) { $dryColour = 'Yellow' }
+                Write-Host ("  estimate : ~{0:N0} prompt tokens ({1}% of the {2:N0}-token budget)" -f $dryEstTokens, $dryPct, $dryBudget) -ForegroundColor $dryColour
+            } else {
+                Write-Host ("  estimate : ~{0:N0} prompt tokens" -f $dryEstTokens) -ForegroundColor Gray
+            }
             $dryUrl = [string]$url
             Write-Host ("  endpoint : {0}" -f ($dryUrl -replace '([?&]key=)[^&]*', '$1<redacted>')) -ForegroundColor Gray
             $dryProblems = @()
