@@ -65,7 +65,12 @@ while ($true) {
         while ($fenceOpen -and $fenceGuard -lt 400) {
             $fenceGuard++
             Write-Host ('  ... ' + $fenceGuard + ' ') -NoNewline -ForegroundColor DarkGray
-            $fenceLine = [Console]::ReadLine()
+            # EDIT-J4: keep one input path - redirected stdin must not go through
+            # Console::ReadLine, which bypasses the host and returns null there.
+            $fenceLine = $null
+            try {
+                if ([Console]::IsInputRedirected) { $fenceLine = Read-Host '  ...' } else { $fenceLine = [Console]::ReadLine() }
+            } catch { $fenceLine = $null }
             if ($null -eq $fenceLine) { break }
             $lineBuffer.Add($fenceLine)
             $fenceOpen = (([regex]::Matches([string]::Join([Environment]::NewLine, $lineBuffer.ToArray()), '```')).Count % 2) -eq 1
@@ -312,6 +317,12 @@ while ($true) {
         continue
     }
 
+    if ($trimmedInput -eq ".plan clear") {
+        $script:GemmaPlan = $null
+        Write-Host "`n[Plan cleared]" -ForegroundColor Green
+        continue
+    }
+
     if ($trimmedInput -eq ".plan") {
         if ([string]::IsNullOrWhiteSpace([string]$script:GemmaPlan)) {
             Write-Host "`n[No plan recorded yet - the model writes one with the update_plan tool]" -ForegroundColor Yellow
@@ -469,8 +480,15 @@ while ($true) {
             Write-Host "`n[Error: $fileName could not be loaded ($($_.Exception.Message)). Current history left untouched.]" -ForegroundColor Red
             continue
         }
+        # AGE-J8: the plan is session state, not conversation, so it rides along
+        # without costing a turn or a token.
+        $restoredPlan = ''
+        try {
+            if ($null -ne $loadedData.PSObject.Properties['Plan']) { $restoredPlan = [string]$loadedData.Plan }
+        } catch { $restoredPlan = '' }
         $Contents.Clear()
         foreach ($turn in $loadedTurns) { [void]$Contents.Add($turn) }
+        if (-not [string]::IsNullOrWhiteSpace($restoredPlan)) { $script:GemmaPlan = $restoredPlan }
         # Repair pairing now, not on the first request: a file written by an older
         # build can contain orphan functionCall/functionResponse parts.
         $repairedTurns = 0
@@ -1828,7 +1846,7 @@ public static class GemmaNativeWindowsDpi {
             if ([bool]$MIRA_AUTOSAVE) {
                 try {
                     if (Get-Command Save-GemmaSession -ErrorAction SilentlyContinue) {
-                        [void](Save-GemmaSession -Path (Join-Path ([string]$MIRA_SESSIONS_DIR) '_autosave.json') -History $Contents)
+                        [void](Save-GemmaSession -Path (Join-Path ([string]$MIRA_SESSIONS_DIR) '_autosave.json') -History $Contents -Plan ([string]$script:GemmaPlan))
                     }
                 } catch { }
             }

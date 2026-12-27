@@ -350,7 +350,7 @@ function Invoke-GemmaGlobTool {
 # .exportsession (Version 2 + ExportedAt + Contents) and is written atomically.
 # ==============================================================================
 function Save-GemmaSession {
-    param([string]$Path, [object]$History)
+    param([string]$Path, [object]$History, [string]$Plan = '')
     # Inline images are megabytes of base64 each; a snapshot keeps a placeholder
     # instead so autosave cannot grow without bound (SESS-J5 groundwork).
     $sanitised = New-Object System.Collections.Generic.List[object]
@@ -370,6 +370,7 @@ function Save-GemmaSession {
         Version     = 2
         ExportedAt  = (Get-Date).ToString('o')
         SessionName = 'Mira'
+        Plan        = [string]$Plan
         Contents    = @($sanitised.ToArray())
     }
     $full = Save-GemmaTextFile -Path $Path -Content ($doc | ConvertTo-Json -Depth 10)
