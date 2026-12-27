@@ -54,6 +54,11 @@ try { $script:GemmaBootMs = [int]$script:GemmaBootWatch.Elapsed.TotalMillisecond
 if ([bool]$MIRA_BOOT_TIMING) {
     Write-Host ("[boot {0} ms | modules {1} ms, {2} file(s)]" -f [int]$script:GemmaBootMs, [int]$script:GemmaLibLoadMs, @($script:GemmaLibModules).Count) -ForegroundColor DarkGray
 }
+if ([bool]$script:BootOnlyRequested) {
+    # Always printed, regardless of the knob: this switch exists to be measured.
+    Write-Host ("boot {0} ms (modules {1} ms, {2} file(s))" -f [int]$script:GemmaBootMs, [int]$script:GemmaLibLoadMs, @($script:GemmaLibModules).Count)
+    return
+}
 
 while ($true) {
     if ($script:OneShotCompleted) { break }

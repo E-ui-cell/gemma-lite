@@ -14,6 +14,10 @@ param(
     [string]$Provider,
     # Build the request, print what it would send, and exit without calling the API.
     [switch]$DryRun,
+    # Load everything, report how long that took, and exit before the prompt. Exists so the
+    # same number can be sampled several times: a single reading on a loaded machine means
+    # nothing, and start-up is a product feature here.
+    [switch]$BootOnly,
     [Parameter(ValueFromRemainingArguments = $true)][string[]]$RemainingArgs
 )
 
@@ -24,6 +28,7 @@ param(
 # exactly as before the split. Keep this script to bootstrapping only.
 # ==============================================================================
 $script:SelfTestRequested = [bool]$SelfTest
+$script:BootOnlyRequested = [bool]$BootOnly
 $script:CliModel = [string]$Model
 $script:CliProvider = [string]$Provider
 $script:DryRunRequested = [bool]$DryRun
