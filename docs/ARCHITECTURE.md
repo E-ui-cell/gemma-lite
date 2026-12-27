@@ -14,6 +14,51 @@ Facts in this document are labelled with where they come from:
 
 ---
 
+## 0. Product thesis, and what that makes this branch
+
+**The product is `gemma.ps1` from the `gemma` repo** — the first one, the cleanest, the one in
+daily use. Everything below is written to serve it.
+
+What it is:
+
+- A coding agent that runs on **Windows 7** with **PowerShell 5.1**, controlling the machine
+  through PowerShell: files, registry, services, settings, GUI automation.
+- **Starts in milliseconds.** No node, no bun, no Electron — a script and the interpreter that
+  is already installed.
+- **Features are cheap to add**, because the whole program is PowerShell a person can read.
+
+Why that is worth protecting: on Windows 7 there is effectively no competition. Node and Bun do
+not run there; ports of `pi` exist but their plugin surface (computer-use, browser control) does
+not work on that platform. A script-based agent is not a retro curiosity on Win7 — it is the only
+member of its category.
+
+Known gaps, stated so nobody plans around them: no computer-use, no browser control. Those are
+future work, not constraints of the architecture.
+
+### 0.1 Hard constraints any merged version must keep
+
+| constraint | why | how it is checked |
+| --- | --- | --- |
+| Windows 7 SP1 + PowerShell 5.1 | the platform | no ternary, no `??`, no `-Parallel`, no `HttpClient` — enforced by contract checks |
+| start-up stays in the low hundreds of ms | the reason it is usable on a cold machine | boot stopwatch, `.debug` and `$MIRA_BOOT_TIMING` (added in build `r2026-12-27.24`) |
+| no load-time `Add-Type` | compiling C# at boot would cost more than the whole program | every `Add-Type` is inside a function; verify on review |
+| TLS 1.2 explicitly | Win7 defaults to TLS 1.0 and the providers reject it | set in `01-bootstrap` and both streamers |
+| no node / bun / .NET install prereq | they are unavailable or unreliable on the target | dependency check: PowerShell only |
+| system control via PowerShell, not a sandbox | that is the product | — |
+
+### 0.2 Consequence: which branch is which
+
+- **`gemma` = the product.** It gets the features and keeps the platform.
+- **`gemma-lite` (this branch) = the specification and the proving ground.** Not a competing
+  product. Its value is the invariant set (§3), the two check suites, and the subsystems that
+  were too risky to debug in the product: transport budgets, stream retry rules, session/repair
+  safety, the gate model, payload economics.
+- **Port direction: *into* `gemma`.** The first thing to port is not a feature — it is the
+  checks, because until `gemma` has them, every port is unverifiable and the branch landscape
+  grows again.
+
+---
+
 ## 1. The situation
 
 The problem is not three repositories. It is **twelve branches**, nine of them inside `gemma`
@@ -284,34 +329,52 @@ Read this as the merge shopping list, not as a ranking.
 
 ## 6. Merge strategy
 
-Three phases, each independently shippable. Do not attempt a big-bang rewrite: the three
-codebases disagree about the shape of the transcript, and that is the one thing a merge cannot
-guess.
+Direction, from §0: **`gemma` is the target, `gemma-lite` is the source of method.** The merge is
+not "combine two codebases" — it is "make `gemma` verifiable, then hand it one proven subsystem at
+a time".
 
-**Phase 0 — freeze the yardstick (done in this branch).**
-The reference architecture exists, its invariants are written down, and 37 + 46 checks enforce
-them. Nothing else can be judged until this is stable.
+**Phase 0 — freeze the yardstick (done here).**
+Invariants written down (§3), 37 structural + 46 behavioural checks, measured context economics,
+measured boot time. Nothing else can be judged until this exists.
 
-**Phase 1 — port features into the reference, one at a time, behind knobs.**
-Each feature from §5 arrives as a module or a knob-gated addition, with a test that fails
-without it. Order by risk, lowest first: prompt library → CI workflows → Tavily → z.ai provider →
-model picker → line editor → TTS → Win7 layer, and the steer queue last, because it is the only
-one that writes into a turn that is already in flight. Everything except steer is independent of
-the transcript shape.
+**Phase 1 — move the checks into `gemma`, before any feature.**
+Both suites are plain PowerShell with no dependencies; they read the script and assert structure.
+Porting them means pointing them at `gemma`'s layout (`agent/`, `ui/`, `providers/`, `config/`)
+and tolerating its different shape: the tool-dispatch and transcript-repair invariants apply as
+they are, the module-list check does not. This is the step that stops the next clone from being
+generated, because a clone now fails a test instead of looking like progress.
 
-**Phase 2 — retire the monoliths.**
-`gemma` and `mira` become read-only archives. Their unique features live in the reference, their
-design writing moves into `docs/`, and their in-tree backups and logs are dropped. Their git
-history stays as the provenance record.
+**Phase 2 — port the proven subsystems into `gemma`, risk order.**
+Lowest risk first, each with the check that fails without it:
 
-**What must not be lost in any phase**
-- The transcript invariants (I1–I3). A merged implementation that gets these wrong cannot talk
-  to Gemini at all, and the failure looks like a model problem rather than a code problem.
-- Win7/5.1 compatibility, if any clone still targets it. Established by measurement
-  (`$PSVersionTable` gates), not by assumption.
-- The ability to run the checks: a merge that deletes the tests is not a merge.
+1. **Minified request bodies** (`ConvertTo-GemmaWireJson`). One function, 36 KB → 9.9 KB on a cold
+   turn, no behaviour change. This is the single best effort-to-value item in the whole branch.
+2. **Tool declarations: trimmed prose + `$MIRA_TOOL_PROFILE`.** Fewer tokens every turn; the
+   `core` profile needs a live check on the model's routing.
+3. **Named stream budgets and the retry rules** (I7, I8): first-byte/idle/total, no retry after
+   output, no fallback after output. This is what the whole engagement started from.
+4. **Session/export/repair safety** (I1, I2, I5, I6): one writer, versioned document, three-pass
+   repair, rollback on failure.
+5. **Gate model** (I9): one rule for `.tools` and for approval.
+6. **Estimate calibration and `.stats`** so the context budget means what it says.
 
----
+**Phase 3 — absorb what the other clones have that `gemma` does not.**
+From the `mira` repo: `ps51-syntax.yml` CI (a hard parse gate) and the release workflow. From the
+clone branches: the z.ai/GLM provider, and the steer queue last (it writes into a turn in flight
+and must respect I6 and I7). From `gemma`'s own prompt library: decide which prompts are live
+before porting eight of them anywhere.
+
+**Phase 4 — retire the clones.**
+The nine `gemma` branches and the three `gemma-lite` branches become read-only once their unique
+behaviour is listed in §1.3 and §5. Their git history stays as provenance. In-tree backups,
+`ai.log`, and the `bakup/` folder are deleted — history keeps the content, and the tree stops
+lying about what the current version is.
+
+**What must not be lost**
+- I1–I3 (transcript shape). A version that gets these wrong cannot talk to Gemini, and the
+  failure looks like a model problem.
+- The Win7 / PS 5.1 floor and the boot budget (§0.1).
+- The checks themselves. A merge that deletes the tests is a clone with extra steps.
 
 ## 7. How to verify a merge
 
@@ -320,6 +383,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\Invoke-GemmaContract
 powershell -NoProfile -ExecutionPolicy Bypass -File .\gemma-lite.ps1 -SelfTest              # 46 behavioural checks
 powershell -NoProfile -ExecutionPolicy Bypass -File .\gemma-lite.ps1 -p 'hi' -DryRun        # request built, nothing sent
 ```
+
+Start-up cost is measured separately, because it is a product feature on the target platform:
+
+```powershell
+# one dim line at startup: total boot ms and the module-parse share
+$env:MIRA_BOOT_TIMING = 'true'
+```
+
+`.debug` always reports it. If a change pushes boot time up, that is a regression in the same
+class as a failing check, not a minor inconvenience.
 
 What these catch: structural drift (a tool declared but not dispatched, a command with no
 handler, a lost module, an undefined call, a 5.1-incompatible construct, a knob nobody reads),
