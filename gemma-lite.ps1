@@ -35,6 +35,14 @@ $script:DryRunRequested = [bool]$DryRun
 # Start-up is a product feature on the target platform: a Win7 box with a spinning disk and
 # PowerShell 5.1 pays for every file it parses. Measure it from the first line, so the cost of
 # anything added later is visible instead of inferred.
+#
+# The host itself is part of what the user waits for and is NOT ours: powershell.exe has to
+# start, load .NET and compile this file before line one runs. Report it separately so the
+# script's own share can be judged on its own, and so "start feels slow" has an address.
+$script:GemmaBootHostMs = -1
+try {
+    $script:GemmaBootHostMs = [int](([DateTime]::Now - [Diagnostics.Process]::GetCurrentProcess().StartTime).TotalMilliseconds)
+} catch { $script:GemmaBootHostMs = -1 }
 $script:GemmaBootWatch = [Diagnostics.Stopwatch]::StartNew()
 $script:GemmaRoot = $PSScriptRoot
 if ([string]::IsNullOrWhiteSpace([string]$script:GemmaRoot)) { $script:GemmaRoot = (Get-Location).ProviderPath }
@@ -52,14 +60,28 @@ $script:GemmaLibModules = @(
     '50-selftest.ps1',
     '90-main.ps1'
 )
+# Per-module cost, so "start is slow" can name a file instead of inviting a guess. The
+# previous report read its module figure from a line BELOW this loop - which never runs, because
+# 90-main ends in the interactive loop and the loader never returns. It printed 0 ms for years
+# of runs. A number that cannot change is worse than no number: it reads as "parsing is free".
+$script:GemmaModuleMs = New-Object System.Collections.Specialized.OrderedDictionary
+$script:GemmaLibLoadMs = 0
 foreach ($script:GemmaLibModule in $script:GemmaLibModules) {
+    # The self test is a development file: 27 KB of checks that a normal run never executes, so a
+    # normal run should not pay to parse it. -SelfTest still loads it, in its usual place.
+    if ($script:GemmaLibModule -eq '50-selftest.ps1' -and -not $script:SelfTestRequested) { continue }
     $script:GemmaLibPath = Join-Path (Join-Path $script:GemmaRoot 'lib') $script:GemmaLibModule
-    if (-not (Test-Path -LiteralPath $script:GemmaLibPath)) {
+    # [IO.File]::Exists instead of Test-Path: the provider layer costs more than the answer.
+    if (-not [IO.File]::Exists($script:GemmaLibPath)) {
         throw "gemma-lite: missing module $($script:GemmaLibPath). Run gemma-lite.ps1 from its own folder so lib\ sits next to it."
     }
+    $script:GemmaModuleStartMs = $script:GemmaBootWatch.Elapsed.TotalMilliseconds
     . $script:GemmaLibPath
+    $script:GemmaModuleMs[$script:GemmaLibModule] = [int]($script:GemmaBootWatch.Elapsed.TotalMilliseconds - $script:GemmaModuleStartMs)
+    # Kept current INSIDE the loop: this is the value the boot report reads, and it must exist
+    # before 90-main runs rather than after the loop that 90-main never leaves.
+    $script:GemmaLibLoadMs = [int]$script:GemmaBootWatch.Elapsed.TotalMilliseconds
 }
-$script:GemmaLibLoadMs = [int]$script:GemmaBootWatch.Elapsed.TotalMilliseconds
 
 
 # -SelfTest: everything is loaded, run the behavioural checks instead of the loop.

@@ -41,6 +41,30 @@ function Normalize-MiraReply {
     return $Text.Trim()
 }
 
+function Get-GemmaBootReport {
+    # Two numbers the user waits for, kept apart: the host (powershell.exe starting, .NET
+    # loading, this file compiling - not ours to optimise) and the script. Then the script's own
+    # split: inside a module, or in the entry file and 90-main's own body.
+    param([string]$Prefix = '')
+    $close = if ($Prefix) { ']' } else { '' }
+    $lines = New-Object System.Collections.Generic.List[string]
+    $hostMs = [int]$script:GemmaBootHostMs
+    $scriptMs = [int]$script:GemmaBootMs
+    $inModules = 0
+    try { foreach ($moduleMs in $script:GemmaModuleMs.Values) { $inModules += [int]$moduleMs } } catch { }
+    $files = 0
+    try { $files = @($script:GemmaModuleMs.Keys).Count } catch { }
+    $hostPart = if ($hostMs -ge 0) { '{0} ms host + {1} ms script' -f $hostMs, $scriptMs } else { '{0} ms script (host unknown)' -f $scriptMs }
+    [void]$lines.Add(('{0}boot {1} ms total: {2}{3}' -f $Prefix, $(if ($hostMs -ge 0) { $hostMs + $scriptMs } else { $scriptMs }), $hostPart, $close))
+    if ($files -eq 0) { return @($lines) }
+    [void]$lines.Add(('{0}  {1} module(s) {2} ms, entry + main body {3} ms{4}' -f $Prefix, $files, $inModules, [Math]::Max(0, $scriptMs - $inModules), $close))
+    try {
+        $slowest = @($script:GemmaModuleMs.GetEnumerator() | Sort-Object -Property Value -Descending | Select-Object -First 5 | ForEach-Object { '{0} {1}' -f ([string]$_.Key -replace '\.ps1$', ''), [int]$_.Value })
+        if ($slowest.Count -gt 0) { [void]$lines.Add(('{0}  slowest: {1}{2}' -f $Prefix, ($slowest -join ', '), $close)) }
+    } catch { }
+    return @($lines)
+}
+
 # MAIN CHAT LOOP
 if ($script:SelfTestRequested) { return }   # -SelfTest: functions only, no loop
 # -Resume restored turns during module load, before the repair helpers existed; report
@@ -52,11 +76,11 @@ if ($script:ResumeRestored) { [void](Show-GemmaHistoryProblems -History $script:
 # module gave 0 ms for the module share, because the loader had not finished yet.
 try { $script:GemmaBootMs = [int]$script:GemmaBootWatch.Elapsed.TotalMilliseconds } catch { $script:GemmaBootMs = 0 }
 if ([bool]$MIRA_BOOT_TIMING) {
-    Write-Host ("[boot {0} ms | modules {1} ms, {2} file(s)]" -f [int]$script:GemmaBootMs, [int]$script:GemmaLibLoadMs, @($script:GemmaLibModules).Count) -ForegroundColor DarkGray
+    foreach ($bootLine in @(Get-GemmaBootReport -Prefix '[' )) { Write-Host $bootLine -ForegroundColor DarkGray }
 }
 if ([bool]$script:BootOnlyRequested) {
     # Always printed, regardless of the knob: this switch exists to be measured.
-    Write-Host ("boot {0} ms (modules {1} ms, {2} file(s))" -f [int]$script:GemmaBootMs, [int]$script:GemmaLibLoadMs, @($script:GemmaLibModules).Count)
+    foreach ($bootLine in @(Get-GemmaBootReport -Prefix '')) { Write-Host $bootLine }
     return
 }
 
@@ -294,7 +318,9 @@ while ($true) {
             Write-Host ("  injection scan : {0}  (`$MIRA_INJECTION_WARN)" -f $(if ([bool]$MIRA_INJECTION_WARN) { 'on' } else { 'off' })) -ForegroundColor Gray
             # Start-up cost is a product feature here (Win7, PS 5.1, cold disk): show it so a
             # dependency or a module that fattens the boot is visible.
-            Write-Host ("  boot           : {0} ms total, {1} ms parsing {2} module(s)" -f [int]$script:GemmaBootMs, [int]$script:GemmaLibLoadMs, @($script:GemmaLibModules).Count) -ForegroundColor Gray
+            # Start-up cost is a product feature here (Win7, PS 5.1, cold disk): show the split so a
+            # dependency or a module that fattens the boot is visible instead of guessed at.
+            foreach ($bootLine in @(Get-GemmaBootReport -Prefix '')) { Write-Host ('  ' + $bootLine) -ForegroundColor Gray }
             continue
         }
         switch ($debugArg) {

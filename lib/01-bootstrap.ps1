@@ -30,7 +30,7 @@ $script:LastAnswer = ''
 $script:LastError = ''
 $script:LastFailureKind = ''
 # Bumped whenever behaviour changes, so a run against a stale checkout is obvious.
-$script:GemmaBuildTag = 'r2026-12-27.29'
+$script:GemmaBuildTag = 'r2026-12-27.30'
 $script:LastToolRounds = 0
 $script:LastStarted = Get-Date
 $script:LastExitCode = 0
@@ -273,17 +273,23 @@ $envAppliedKnobs = 0
 $envAppliedNames = New-Object System.Collections.Generic.List[string]
 $envUnknownKnobs = New-Object System.Collections.Generic.List[string]
 try {
-    foreach ($envKnob in (Get-ChildItem Env: | Where-Object { $_.Name -match '^MIRA_[A-Z0-9_]+$' })) {
-        $envExisting = Get-Variable -Name $envKnob.Name -Scope Script -ErrorAction SilentlyContinue
-        if ($null -eq $envExisting) { [void]$envUnknownKnobs.Add([string]$envKnob.Name); continue }
-        $envRaw = [string]$envKnob.Value
+    # [Environment]::GetEnvironmentVariables() returns a plain dictionary; Get-ChildItem Env: has to
+    # build a PSObject per variable and pipe it through Where-Object. Same answer, far less work on
+    # every single start.
+    $envAll = [Environment]::GetEnvironmentVariables()
+    foreach ($envName in @($envAll.Keys)) {
+        $envKey = [string]$envName
+        if ($envKey -notmatch '^MIRA_[A-Z0-9_]+$') { continue }
+        $envExisting = Get-Variable -Name $envKey -Scope Script -ErrorAction SilentlyContinue
+        if ($null -eq $envExisting) { [void]$envUnknownKnobs.Add($envKey); continue }
+        $envRaw = [string]$envAll[$envName]
         $envCurrent = $envExisting.Value
         $envTyped = ConvertFrom-GemmaEnvValue -Raw $envRaw -Current $envCurrent
-        if ($null -eq $envTyped) { [void]$envUnknownKnobs.Add([string]$envKnob.Name + ' (bad value)'); continue }
+        if ($null -eq $envTyped) { [void]$envUnknownKnobs.Add($envKey + ' (bad value)'); continue }
         try {
-            Set-Variable -Name $envKnob.Name -Value $envTyped -Scope Script -Force
+            Set-Variable -Name $envKey -Value $envTyped -Scope Script -Force
             $envAppliedKnobs++
-            [void]$envAppliedNames.Add([string]$envKnob.Name)
+            [void]$envAppliedNames.Add($envKey)
         } catch { }
     }
 } catch { }

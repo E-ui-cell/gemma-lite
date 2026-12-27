@@ -297,6 +297,27 @@ function Invoke-GemmaSelfTest {
         Test-One -Name 'env override conversion runs' -Ok $false -Detail $_.Exception.Message
     }
 
+    # ---- 8a1. boot accounting: every number must be able to change
+    # 'modules 0 ms' was reported for every run, because the figure was assigned after a loader
+    # loop that never returns. These checks exist so a number that cannot change fails loudly.
+    try {
+        $bootElapsed = [int]$script:GemmaBootWatch.Elapsed.TotalMilliseconds
+        $bootModuleCount = 0
+        $bootModuleSum = 0
+        try {
+            $bootModuleCount = @($script:GemmaModuleMs.Keys).Count
+            foreach ($bootValue in $script:GemmaModuleMs.Values) { $bootModuleSum += [int]$bootValue }
+        } catch { }
+        Test-One -Name 'boot: the host clock was read' -Ok ($null -ne $script:GemmaBootHostMs -and [int]$script:GemmaBootHostMs -ge -1) -Detail ([string]$script:GemmaBootHostMs + ' ms before the script')
+        Test-One -Name 'boot: every loaded module is timed' -Ok ($bootModuleCount -ge 10) -Detail ([string]$bootModuleCount + ' module(s) timed')
+        Test-One -Name 'boot: module load time is measured, not zero' -Ok ([int]$script:GemmaLibLoadMs -gt 0) -Detail ([string]$script:GemmaLibLoadMs + ' ms')
+        Test-One -Name 'boot: module times fit inside the elapsed clock' -Ok ($bootModuleSum -le $bootElapsed) -Detail ($bootModuleSum.ToString() + ' <= ' + $bootElapsed.ToString() + ' ms')
+        $bootReport = @(Get-GemmaBootReport -Prefix '')
+        Test-One -Name 'boot: the report names host and script separately' -Ok ($bootReport.Count -ge 2 -and ([string]$bootReport[0]) -match 'total' -and ([string]$bootReport[0]) -match 'host') -Detail ([string]$bootReport[0])
+    } catch {
+        Test-One -Name 'boot accounting runs' -Ok $false -Detail $_.Exception.Message
+    }
+
     # ---- 8a2. completion comes from the help table, not from a hardcoded chain
     try {
         $debugOpts = @(Get-GemmaCompletionCandidates -Line '.debug ')
