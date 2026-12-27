@@ -152,6 +152,8 @@ $MIRA_TOOL_OUTPUT_MAX_LINE_CHARS = 2000     # per-line cap (minified bundles, ba
 $MIRA_TOOL_REPEAT_LIMIT = 3                 # deny an identical tool call after N repeats in one turn (0 = off)
 $MIRA_COMPACTION_KEEP_TOKENS = 15000        # recent history kept verbatim, in estimated tokens (AGE-J3)
 $MIRA_COMPACTION_STUB_MIN_CHARS = 2000      # older tool results bigger than this collapse to a stub (HIST-J3)
+$MIRA_MEDIA_DEDUPE = $true                  # send one copy of an identical inline image (SESS-J5)
+$MIRA_CACHE_DISCIPLINE = $true              # warn when the request prefix changes (prompt cache miss, AGE-J7)
 $MIRA_CONFIG_FILE = $(if ($env:GEMMA_CONFIG) { $env:GEMMA_CONFIG } else { Join-Path (Join-Path $HOME '.gemma') 'config.json' })
 $MIRA_SESSIONS_DIR = Join-Path (Join-Path $HOME '.gemma') 'sessions'
 $MIRA_AUTOSAVE = $true                      # save the conversation after every completed turn
@@ -2901,6 +2903,26 @@ function ConvertTo-GemmaRequestContents {
     }
     if ($imageParts.Count -eq 0) { return $ContentsObject }
 
+    # SESS-J5: identical images (the same screenshot of an unchanged window, or a
+    # file attached twice) are stubbed after their newest occurrence.
+    $dupDrop = @{}
+    if ([bool]$MIRA_MEDIA_DEDUPE -and $imageParts.Count -gt 1) {
+        try {
+            $sha = [System.Security.Cryptography.SHA256]::Create()
+            try {
+                $seen = @{}
+                for ($di = $imageParts.Count - 1; $di -ge 0; $di--) {
+                    $data = ''
+                    try { $data = [string]$imageParts[$di].part.inline_data.data } catch { $data = '' }
+                    if ([string]::IsNullOrEmpty($data)) { continue }
+                    $bytes = [Text.Encoding]::UTF8.GetBytes($data)
+                    $hash = [BitConverter]::ToString($sha.ComputeHash($bytes))
+                    if ($seen.ContainsKey($hash)) { $dupDrop[$di] = $true } else { $seen[$hash] = $true }
+                }
+            } finally { $sha.Dispose() }
+        } catch { $dupDrop = @{} }
+    }
+
     # Bound the current-turn images by the same trigger/target/count budgets.
     $trigger = [int]$MIRA_MEDIA_TRIGGER_BYTES
     $target = [int]$MIRA_MEDIA_TARGET_BYTES
@@ -2922,7 +2944,10 @@ function ConvertTo-GemmaRequestContents {
 
     # Stub every image NOT in the kept current-turn set (older turns + budget cut).
     $keptSet = @{}
-    for ($i = $cut; $i -lt $imageParts.Count; $i++) { $keptSet[$i] = $true }
+    for ($i = $cut; $i -lt $imageParts.Count; $i++) {
+        if ($dupDrop.ContainsKey($i)) { continue }
+        $keptSet[$i] = $true
+    }
     $newContents = New-Object System.Collections.Generic.List[object]
     $imgIdx = 0
     $turnIdx = 0
@@ -5089,6 +5114,28 @@ public static class GemmaNativeWindowsDpi {
             -SystemInstruction $SystemInstruction `
             -Contents $Contents `
             -CurrentTurnStart $turnStartCount
+
+        # AGE-J7: prompt caching only pays off while the head of the request stays
+        # byte-identical. Fingerprint it and say so when it moves.
+        if ([bool]$MIRA_CACHE_DISCIPLINE) {
+            try {
+                $prefixText = ''
+                if ($null -ne $payloadObj.systemInstruction) { $prefixText += [string]($payloadObj.systemInstruction | ConvertTo-Json -Depth 8 -Compress) }
+                if ($null -ne $payloadObj.tools) { $prefixText += [string]($payloadObj.tools | ConvertTo-Json -Depth 8 -Compress) }
+                if ($prefixText) {
+                    $shaPrefix = [System.Security.Cryptography.SHA256]::Create()
+                    try {
+                        $prefixHash = [BitConverter]::ToString($shaPrefix.ComputeHash([Text.Encoding]::UTF8.GetBytes($prefixText)))
+                    } finally { $shaPrefix.Dispose() }
+                    if ($null -eq $script:GemmaPrefixHash) {
+                        $script:GemmaPrefixHash = $prefixHash
+                    } elseif ($script:GemmaPrefixHash -ne $prefixHash) {
+                        Write-Host "[cache] request prefix changed (system instruction or tool set) - the provider prompt cache will miss this turn" -ForegroundColor DarkYellow
+                        $script:GemmaPrefixHash = $prefixHash
+                    }
+                }
+            } catch { }
+        }
 
         $usingAntigravityOAuth = ($script:Provider -eq 'antigravity')
         $usingNvidia = ($script:Provider -eq 'nvidia')
