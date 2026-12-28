@@ -1,0 +1,71 @@
+This full script has a few real **PowerShell 5.1**, **variable/scoping**, and **state-handling** bugs that will cause runtime errors or subtle misbehavior. Here are the concrete bugs to fix first.
+
+---
+
+### 1. Critical Runtime Bugs (Will Throw or Break Execution)
+
+* **Inside `while ($true)` chat loop — `Invoke-GemmaScreenshotTool` is re-defined on every single user prompt:**
+* `function Invoke-GemmaScreenshotTool` sits *inside* the `while ($true)` loop right after `else { $userParts = @( @{ text = $rawInput } ) }`. Every turn re-compiles/re-defines the function unnecessarily, and defines it only after user input parsing rather than alongside the other tools. Move `Invoke-GemmaScreenshotTool` out above the main loop with the other tool functions.
+
+
+* **Inside `Invoke-GemmaContextCompaction` — `$parts[$p].functionResponse = $frObj` throws when `$parts[$p]` is a `[pscustomobject]`:**
+* In the `if` branch (`$parts[$p]` is a hashtable), `$parts[$p].functionResponse = $frObj` works. In the `else` branch, `$fr` is read from `$parts[$p].PSObject.Properties['functionResponse']` (which may be a `[pscustomobject]` with read-only or non-indexed access depending on how it was constructed), and `$parts` is a newly created array `@($turn.parts)`. Mutating `$parts[$p]` only updates the local array, then `$Contents[$i] = @{ role = 'user'; parts = $parts }` replaces the turn—*if* `$parts[$p].functionResponse = ...` doesn't fail on a `NoteProperty` with a restricted type. Even better, reconstruct `@($parts | ...)` cleanly with a new hashtable part instead of mutating in place.
+
+
+* **Inside `Invoke-GemmaPowerShellTool` — `$output` can be `$null` or a collection, and `$output.Length` / `$output.Substring(...)` can throw on non-strings:**
+* `Out-String -Width $MIRA_POWERSHELL_OUTPUT_WIDTH` normally returns a string, but if `$Command` produces nothing or an unusual object, checking `[string]$output` first avoids surprise `.Length` or `.Substring` calls on non-string values. Also, if `Invoke-Expression $Command` runs a script/command that calls `exit`, in a host/runspace context that can behave unexpectedly compared to `return` or `throw`.
+
+
+* **Inside `Invoke-GemmaFallbackWebSearch` — `Invoke-RestMethod` on `bing.com` often returns a parsed HTML object or throws on HTTP/TLS/bot blocks, and `[net.WebUtility]` may need `System.Net` / `System.Web`:**
+* On Windows PowerShell 5.1, `Invoke-RestMethod` against an HTML page can return an `mshtml` / `HTMLDocument` COM object or string depending on headers/content-type, and `[string]$resp` on a COM HTML document won't always be raw HTML source. Using `[System.Net.HttpWebRequest]` or `Invoke-WebRequest -UseBasicParsing` is much more predictable when scraping raw markup.
+
+
+
+---
+
+### 2. Logic & State Bugs
+
+* **Inside the main `while ($true)` loop — `$turnStopwatch` is started *before* the `while ($toolLoop)` loop, and never reset if a prior turn or retry happens, while `$turnPromptTokens` and `$turnCompletionTokens` accumulate across tool rounds:**
+* That part is intentional (`One stopwatch and token accumulator cover the entire turn`), **but** if a proactive context-compaction `continue` happens inside the tool round (`while ($Contents.Count -gt $roundStartCount) { ... }; continue`), `$turnStopwatch` keeps ticking across retries—acceptable for total turn time, though worth being aware of.
+
+
+* **Inside the tool-execution loop — `web_search` and `get_tool_output` are only added to `$functionDeclarations` when `$script:AgenticWebSearchEnabled -and (Test-Path -LiteralPath (Get-AntigravityTokenPath))`:**
+* Earlier we noted `get_tool_output` is gated by Antigravity OAuth even though `Save-GemmaToolOutput` works for any provider (`nvidia`, `gemini`, `antigravity`). If you're running `nvidia` without an Antigravity token and a tool output exceeds `200,000` bytes, the model is told to call `get_tool_output`, which isn't in `$functionDeclarations`! Decouple `get_tool_output` from Antigravity OAuth so it is available whenever tool memory is enabled.
+
+
+* **Inside `Read-GemLineConsole` — inconsistent multi-match prompt labels and `Tab` on non-end cursor:**
+* In `.` command completion (`$b -match '^\.[^\s]*$'`), multiple matches print ``r`nYou:` instead of ``r`n> ` used elsewhere, and in `.file` / `.text` / `.exportsession` / `.loadsession` multiple matches also print ``r`nYou:`.
+* When `Tab` is pressed while `$c -ne $b.Length`, it does `continue` (no-op), which is fine, though `Ctrl+C` clears `$b` and sets `[Console]::SetCursorPosition($prompt, $row)`—if `$row` is near the bottom of the buffer and scrolling occurred earlier, `$row` can drift slightly from the actual visible row. Re-anchoring `$row = [Math]::Max(0, [Console]::CursorTop - ($renderedRows - 1))` or tracking scroll offset prevents visual drift after terminal scrolling.
+
+
+* **Inside `Save-GeminiCodeBlocks` — `Set-Content -Path $fileName` without `-LiteralPath`:**
+* Using `-LiteralPath $fileName` is safer and more consistent with the rest of your file operations.
+
+
+* **Inside `.exportsession` — hardcoded `"Mira"` session name with a leftover comment:**
+* `SessionName = "Mira" # <-- Change this to match your session name`—minor, easy to tie to `$MIRA_CONSOLE_TITLE` or session metadata if you want.
+
+
+
+---
+
+### 3. Security & Hardening Notes
+
+* **Inside `Invoke-GemmaEditFileTool` — check `[System.IO.Path]::IsPathRooted($Path)` instead of only `$Path.StartsWith('\')`:**
+* Right now `$Path.StartsWith('\')` catches `\foo`, and `$withinRoot` catches `C:\outside\file.ps1`, so it already blocks escaping `$rootFull`. Using `[System.IO.Path]::IsPathRooted($Path)` makes the check explicit for any rooted path (`\...`, `C:\...`, `\\server\share`).
+
+
+* **Inside `Invoke-GemmaPowerShellTool` and `!` local commands — `Invoke-Expression`:**
+* As noted in your `file-management` skill, `Invoke-Expression` executes arbitrary strings. For an interactive personal PowerShell CLI where you explicitly run `!` or approve `run_powershell`, it's expected—just keep `run_powershell` in `ask` mode by default when testing untrusted prompts or tool outputs.
+
+
+
+---
+
+### 4. Quick Wins to Apply Right Now
+
+1. Move `Invoke-GemmaScreenshotTool` outside the `while ($true)` loop.
+2. Expose `get_tool_output` regardless of whether the Antigravity token file exists.
+3. Unify the multi-match tab-completion prompt string in `Read-GemLineConsole` to `> `.
+4. Replace `Invoke-RestMethod` on Bing HTML in `Invoke-GemmaFallbackWebSearch` with `Invoke-WebRequest -UseBasicParsing` (or drop the Bing HTML scraper if you rely on `quick_web` / grounded search).
+

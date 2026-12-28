@@ -1,0 +1,132 @@
+### Critical & High-Severity Bugs
+
+#### 1. Model variable mismatch: `$MODEL` vs. `$script:MODEL`
+
+* **Location:** Top-level configuration (`$MODEL = $MIRA_DEFAULT_MODEL`), `Invoke-GeminiModelSwitcher` (`$script:MODEL = ...`), `Invoke-GemmaSseStream` (`model = $script:MODEL`), `Build-GeminiPayload` (`$script:MODEL -match ...`), and the main request loop (`model = $MODEL` for Antigravity, `model = $script:MODEL` inside `ConvertTo-GemmaNvidiaPayload`, and `$script:MODEL` in the status bar).
+* **Why it breaks:** At script scope, `$MODEL` and `$script:MODEL` refer to the same script-level variable, **except** inside functions where `$MODEL` is not explicitly declared in a local/parameter scope—PowerShell resolves `$MODEL` dynamically up the call stack, which works until a caller or nested scope shadows `$MODEL` or a `PSCustomObject` / hashtable key collides. Worse, `Invoke-GeminiModelSwitcher` sets `$script:MODEL`, while the Antigravity envelope in the main loop reads `$MODEL`. If `$MODEL` is ever shadowed in a caller frame (for instance, when dot-sourced or invoked from another script), switching models via `.model` and sending an Antigravity request can diverge.
+* **Fix:** Pick a single canonical variable (`$script:MODEL` or `$MODEL`) and use it consistently everywhere, including `Invoke-GemmaAntigravityRequest` and the main payload builders.
+
+#### 2. `.loadsession` deserializes `PSCustomObject`s into a history that breaks hashtable-style mutations and `ConvertTo-Json` round-trips
+
+* **Location:** `.exportsession` and `.loadsession` in the main chat loop, interacting with `Invoke-GemmaContextCompaction`, `Remove-GemmaConsumedImages`, `ConvertTo-GemmaBoundedToolOutputs`, and `Repair-GemmaMessages`.
+* **Why it breaks:**
+* `.exportsession` serializes `$Contents` with `ConvertTo-Json -Depth 10`. A depth of `10` is tight for deeply nested tool outputs (`functionResponse.response` containing structured objects or long strings) and can truncate or stringify nested structures unexpectedly.
+* `.loadsession` runs `ConvertFrom-Json`, turning every turn and part into `[PSCustomObject]` rather than `[hashtable]`. While several functions check `$part -is [System.Collections.IDictionary] -or $part.PSObject.Properties[...]`, `Invoke-GemmaContextCompaction` only checks `$turn.role -ne 'user'` on deserialized objects, and `ConvertTo-GemmaBoundedToolOutputs` checks `$resp -is [System.Collections.IDictionary]`—if a deserialized `functionResponse.response` is a `PSCustomObject`, `ConvertTo-GemmaBoundedToolOutputs` skips truncating it in the request projection!
+* Also, `$sessionData` in `.exportsession` hardcodes `SessionName = "Mira"` rather than using `$sessionName`.
+
+
+* **Fix:** Increase `ConvertTo-Json` depth (e.g., `-Depth 30`) on `.exportsession`, normalize loaded turns/parts or ensure all bounding/compaction helpers handle both `IDictionary` and `PSCustomObject` uniformly, and populate `SessionName` with `$sessionName`.
+
+#### 3. `Invoke-GemmaAntigravityStream` uses mutable `$script:_agy*` globals across calls and lacks a `finally` cleanup
+
+* **Location:** `Invoke-GemmaAntigravityStream` and its `$processChunk` scriptblock.
+* **Why it breaks:** Because PowerShell scriptblocks do not rebind local variables by reference for mutation the way closures in lexical languages do, `$processChunk` mutates `$script:_agyReason`, `$script:_agyAnswer`, `$script:_agyCalls`, `$script:_agyUsage`, `$script:_agyFinish`, `$script:_agyGrounding`, `$script:_agyPrintedAnswer`, `$script:_agyPrintedReason`, and `$script:_agyLastPartWasThought`.
+* If `Invoke-GemmaAntigravityStream` throws mid-stream (for example on a mid-stream JSON API error or Ctrl+C), those `$script:_agy*` variables retain stale data from the aborted stream.
+* Furthermore, `Show-GemmaThoughtTicker` may be left in an active state (`$script:GemmaTickerActive = $true`) if an error occurs after a thought chunk and before a final answer or `functionCall` part.
+
+
+* **Fix:** Initialize and reset all `$script:_agy*` variables at entry **and** clean them up in a `finally` block alongside calling `Show-GemmaThoughtTicker -Finalize -NewLine` on exit/error paths.
+
+#### 4. Duplicate `function` definitions inside the `while ($true)` chat loop
+
+* **Location:** Inside the main `while ($true)` loop: `function Invoke-GemmaScreenshotTool { ... }` is defined on every single user prompt iteration.
+* **Why it breaks:** Redefining a function inside a loop is unnecessary overhead on every turn and makes debugging/stepping noisier. Worse, if a function name inside a loop ever collides with a variable or parameter name, or if you inspect function definitions, re-parsing the AST on every prompt is wasteful.
+* **Fix:** Move `Invoke-GemmaScreenshotTool` out of the `while ($true)` loop to file/script scope alongside the other tool implementations.
+
+#### 5. `Invoke-GemmaEditFileTool` path & security edge cases
+
+* **Location:** `Invoke-GemmaEditFileTool`.
+* **Why it breaks:**
+* **Rooted path check:** `if ($Path.StartsWith('\')) { return "ERROR: absolute paths are not allowed." }` rejects backslash-prefixed paths, while the `edit_file` tool schema states *"File path to edit, relative to the current working directory or absolute."* If you *do* want relative-only workspace edits, say so in the schema; if you want workspace-bounded paths that can be passed as relative paths, check `[System.IO.Path]::IsPathRooted($Path)` explicitly and explain why rooted paths outside or inside are handled that way.
+* **ADS check:** `if ($full.Length -gt 2 -and $full.Substring(2).Contains(':'))` catches `C:\path:stream`, which is good for Windows alternate data streams, though `[System.IO.Path]::GetFullPath` on Windows can normalize or throw depending on invalid characters.
+* **Regex escaping in `old_str`:** `$count = ([regex]::Matches($normText, [regex]::Escape($normOld))).Count` works for literal matching, which is right for exact string replacement, **but** `[regex]::Matches` on very large strings with many matches or special line endings can be slower than index scanning (`IndexOf` loop), and if `$normOld` is empty (already guarded) it's safe, though counting occurrences via a simple `IndexOf` loop avoids regex engine overhead on large files.
+
+
+
+---
+
+### Medium-Severity Bugs & Logic Flaws
+
+#### 6. `Invoke-GemmaSseStream` silently swallows JSON parse errors and mis-handles array-formatted `delta.content`
+
+* **Location:** `Invoke-GemmaSseStream`.
+* **Why it breaks:**
+* `try { $chunk = $data | ConvertFrom-Json } catch { continue }` silently ignores malformed or partial JSON frames without any diagnostic output even when `$script:VerboseOutput` is `$true`.
+* When `$delta.content` is a `[System.Array]`, `(@($delta.content) | ForEach-Object { [string]$_ }) -join ""` assumes elements are strings or objects with clean `.ToString()` representations rather than structured content blocks (`@{ type = 'text'; text = '...' }`).
+* `Show-GemmaThoughtTicker -Finalize -NewLine` is called unconditionally at the end of `Invoke-GemmaSseStream` even if no thought tokens were ever printed (`$printedReason -eq $false`), which can emit an extra blank line when a non-thinking model streams a response.
+
+
+
+#### 7. `ConvertTo-GemmaNvidiaPayload` tool-call IDs and `content` serialization quirks
+
+* **Location:** `ConvertTo-GemmaNvidiaPayload`.
+* **Why it breaks:**
+* When a `model` turn has `functionCall` parts without an `id`, `ConvertTo-GemmaNvidiaPayload` synthesizes `'call_' + $callSeq`. However, `Repair-GemmaMessages` or a prior turn might have already assigned or expected an ID, and if a `user` turn has `functionResponse` parts whose `.id` is empty or differs from the synthesized `'call_' + $callSeq`, OpenAI-compatible Chat Completions endpoints can reject `role: "tool"` messages whose `tool_call_id` does not match a prior `assistant.tool_calls[i].id`.
+* In `$msg`:
+```powershell
+if ($textContent -or $toolCalls.Count -eq 0) { $msg.content = $textContent } else { $msg.content = $null }
+
+```
+
+
+If `$toolCalls.Count -gt 0` and `$textContent` is whitespace-only (`"   "`), `$textContent` is truthy in PowerShell, so `$msg.content` becomes `"   "` instead of `$null`. Checking `(-not [string]::IsNullOrWhiteSpace($textContent)) -or $toolCalls.Count -eq 0` is cleaner.
+
+
+
+#### 8. `Read-GemLineConsole` prompt label inconsistency & `Read-Host` fallback on Ctrl+C
+
+* **Location:** `Read-GemLineConsole` and `Read-GemLineFallback`.
+* **Why it breaks:**
+* On multi-match Tab completion for `.` commands, `.grounding`/`.auth`/`.effort`/`.verbose`/`.sse`, and `.file`/`.text`/`.exportsession`/`.loadsession`, `Read-GemLineConsole` writes `You: ` (`"You: "`), whereas `!` commands and `.model` / `.skill` write `> `. That creates inconsistent prompt prefixes after multi-match completions.
+* Inside `Read-GemLineConsole`, pressing `Ctrl+C` clears the buffer in-place (`$b = ''`), which is intentional when `TreatControlCAsInput = $true`. However, if an unexpected exception occurs inside `Read-GemLineConsole`, `Read-GemLineFallback` catches it, resets `TreatControlCAsInput = $false`, prints `[Console input fallback]`, and falls back to `Read-Host '   >'`—which will *not* support multi-line paste or custom Tab completion for the rest of that prompt.
+
+
+
+#### 9. `Invoke-GemmaContextCompaction` and `Invoke-GemmaHistoryTrim` scope & reference assumptions
+
+* **Location:** `Invoke-GemmaContextCompaction` and `Invoke-GemmaHistoryTrim`.
+* **Why it breaks:**
+* `Invoke-GemmaContextCompaction` directly mutates the script-scope `$Contents` variable rather than taking `[System.Collections.ArrayList]$History` as a parameter like `Rollback-MiraTurn`, `Remove-GemmaConsumedImages`, and `Invoke-GemmaHistoryTrim` do. Passing `$History` explicitly makes the data flow predictable and testable.
+* In `Invoke-GemmaHistoryTrim`, token estimation uses a naive `chars / 4.0` heuristic and counts base64 image string length directly. That's fine as a rough emergency valve, **but** after trimming oldest turns, it does not account for `systemInstruction` or tool schema token overhead, so a request with huge tool definitions or a large system prompt can still hit context limits even when turn character counts look modest.
+
+
+
+#### 10. `Invoke-GemmaFallbackWebSearch` (Bing scraping) fragility & HTML entity/encoding edge cases
+
+* **Location:** `Invoke-GemmaFallbackWebSearch`.
+* **Why it breaks:**
+* Bing search HTML structure (`<li class="b_algo"...>` and `/ck/a?...u=a1...`) changes regularly and frequently returns bot/CAPTCHA pages or empty results for automated requests.
+* When Bing unwraps `u=a1<base64url>`, `$b64` padding (`==` or `=`) is appended based on `$b64.Length % 4`. Note that in standard base64 decoding, `Length % 4 == 1` is invalid base64 and can throw in `[Convert]::FromBase64String`, which is wrapped in `try/catch`, so it won't crash the loop, just leave `$href` as the redirect URL.
+
+
+
+---
+
+### Low-Severity / Maintainability & UX Issues
+
+1. **System prompt phrasing & stray backticks:**
+* `$MIRA_DEFAULT_SYSTEM_PROMPT` starts with `"You Professional assistant."` (missing `"are a"` / `"am a"`) and includes ``adult speech`` with literal backticks inside a double-quoted string. Cleaning up the wording makes instructions crisper.
+
+
+2. **Dead/redundant image-bounding path:**
+* `Build-GeminiPayload` calls `ConvertTo-GemmaRequestContents` first, and only calls `ConvertTo-GemmaBoundedContents` when the result is not an array. Because `ConvertTo-GemmaRequestContents` returns `$ContentsObject` when there are no images (which in `Build-GeminiPayload` was already wrapped with `@(...)` in `ConvertTo-GemmaBoundedToolOutputs`), `ConvertTo-GemmaBoundedContents` is largely redundant in normal flow.
+
+
+3. **Unused `$script:_agySig` variable:**
+* `$script:_agySig = $null` is initialized in `Invoke-GemmaAntigravityStream` with a comment noting thought signatures are captured per `functionCall` part above, leaving an unused variable behind.
+
+
+4. **Hardcoded `Tls12` assignment:**
+* `[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12` is set at startup and inside stream helpers. On modern .NET runtimes, overwriting `SecurityProtocol` with only `Tls12` instead of bitwise ORing (`-bor`) can restrict newer TLS versions if needed, though on legacy Windows 7 `.NET 4.x` `Tls12` is typically the highest supported protocol.
+
+
+
+---
+
+### Recommended Priority Order to Fix
+
+1. **Unify `$MODEL` vs. `$script:MODEL`** and **clean up `$script:_agy*` state in a `finally` block** inside `Invoke-GemmaAntigravityStream`.
+2. **Fix `.exportsession` / `.loadsession` object types & JSON depth** (`-Depth 30` and consistent `IDictionary` / `PSCustomObject` handling in `ConvertTo-GemmaBoundedToolOutputs` and `Invoke-GemmaContextCompaction`).
+3. **Move `Invoke-GemmaScreenshotTool` outside the `while ($true)` loop** and **standardize prompt strings (`> `) in `Read-GemLineConsole`**.
+4. **Harden `Invoke-GemmaEditFileTool` path checks** (`[IO.Path]::IsPathRooted` alignment with tool docs) and **refine `ConvertTo-GemmaNvidiaPayload` whitespace/ID handling**.
+

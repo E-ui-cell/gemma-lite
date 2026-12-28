@@ -1,0 +1,245 @@
+## Deep Architectural & Bug Review: `gemma-lite.ps1` (PowerShell 5.1)
+
+Below is a comprehensive architectural audit and GitHub-style engineering issue specification written so an autonomous coding agent (such as a `gemini-2.5-thinking` agent) can read it and apply concrete, self-contained PowerShell 5.1 patches to `gemma-lite.ps1`.
+
+---
+
+### Deep Audit Findings
+
+#### 1. Turn & Round State Architecture
+
+* **Per-turn re-allocation of static functions and tool definitions:** Inside `while ($true)` (the main chat loop), `Invoke-GemmaScreenshotTool` and `$functionDeclarations` are reconstructed on every single user prompt. In PowerShell 5.1, re-defining functions and rebuilding hashtable arrays every turn wastes allocations and clutters function scope. Static declarations belong outside `while ($true)`; only turn-scoped state (`$turnStartCount`, `$turnStopwatch`, `$turnPromptTokens`, `$turnCompletionTokens`, `$script:CurrentTurnAllowAll`) should reset per turn.
+
+
+* **One `user` turn emitted per tool call instead of one `user` turn per round:** Inside `foreach ($call in $functionCalls)`, each `functionResponse` (and any attached screenshot `inline_data`) is wrapped in its own `@{ role = "user"; parts = ... }` entry and immediately added to `$Contents`. When a model emits $N$ parallel function calls in a single round, `$Contents` appends $N$ separate `user` turns rather than one `user` turn containing all $N$ `functionResponse` parts. This distorts turn counts used by `Invoke-GemmaContextCompaction -KeepRecentTurns 6` and `Invoke-GemmaHistoryTrim -KeepRecentTurns 4`, causing recent conversational turns to be evicted early during multi-tool reasoning.
+
+
+* **Lossy collapse of final `model` parts:** At the completion of a turn, `$reply` is built from thought and answer text and stored as `@{ role = "model"; parts = @( @{ text = $reply } ) }`. Any `thoughtSignature` metadata on final/tool parts is discarded, and thought text is merged into plain text history rather than preserved as structured parts.
+
+
+* **Asymmetric streaming vs. blocking execution models:** `Invoke-GemmaSseStream` and `Invoke-GemmaAntigravityStream` run synchronously on the calling thread with inline `ReadLineAsync().Result` polling, whereas non-streamed/fallback requests spin up a separate `[Management.Automation.Runspaces.RunspaceFactory]::CreateRunspace()` + `[PowerShell]::Create()` pipeline. Cancellation, timeout, error handling, and rollback logic are split across two different execution models.
+
+
+
+#### 2. Session Interruption & Recovery (`Ctrl+C`, Trim/Retry, Errors)
+
+* **No `Ctrl+C` interruption during streaming requests:** When `$script:EnableStreaming` is `$true`, `Invoke-GemmaSseStream` and `Invoke-GemmaAntigravityStream` run without checking `[Console]::KeyAvailable` for `Ctrl+C` (`[ConsoleModifiers]::Control` + `[ConsoleKey]::C`). Even though `$canReadConsoleKeys` sets `[Console]::TreatControlCAsInput = $true` before the stream call, the stream loops never read keys, so pressing `Ctrl+C` either does nothing or gets swallowed/misrouted instead of aborting the HTTP request/stream, rolling back `$Contents` to `$turnStartCount`, and returning cleanly to the prompt.
+
+
+* **Index drift on proactive context trim + `continue`:** In the proactive budget check inside `while ($toolLoop)`, if `$preEstimateTokens -gt $MIRA_CONTEXT_TOKEN_BUDGET`, `Invoke-GemmaHistoryTrim` removes elements from index `0` of `$Contents`, and then the loop executes:
+```powershell
+while ($Contents.Count -gt$roundStartCount) { $Contents.RemoveAt($Contents.Count - 1) }
+continue
+
+```
+
+
+Removing $K$ oldest turns shifts every remaining index in `$Contents` left by $K$, invalidating `$roundStartCount` (and leaving `$turnStartCount` unadjusted), which can discard valid turns from the current turn or leave stale indices.
+
+
+* **Non-API exceptions misclassified as `[API Failure]`:** The outer `try / catch` wrapping the entire turn catches all exceptions—including local PowerShell/Win32/file errors—and emits `[API Failure]: $errMsg` before running `Rollback-MiraTurn -History $Contents -StartCount $turnStartCount`.
+
+
+
+#### 3. Session Clear (`.clear`) & Session Persistence Bugs
+
+* **Case-sensitive `.clear` / `clear` check:** `if ($trimmedInput -eq "clear" -or $trimmedInput -eq ".clear")` uses `-eq` (case-sensitive in PowerShell when compared against certain strings or strict conventions, whereas other commands use `-ieq`). It should use `-ieq` for both `clear` and `.clear`.
+
+
+* **Incomplete session reset on `.clear`:** `.clear` only calls `$Contents.Clear()` and `Clear-Host`. It fails to reset `$script:LastPromptTokens = 0`, `$script:CurrentTurnAllowAll = $false`, and `$script:ToolMemory` (and optional offloaded files in `$MIRA_TOOL_MEMORY_DIR`).
+
+
+* **`.save` crashes or extracts wrong text on non-text or tool turns:** `.save` selects the last turn with `role -eq "model"` and passes `$lastModelTurn.parts[0].text` to `Save-GeminiCodeBlocks`. If the last `model` turn is a `functionCall` turn (e.g., after an interruption or error), `parts[0].text` is `$null` or `parts[0]` is a `functionCall` object.
+
+
+* **`.loadsession` mixes `PSCustomObject`s with hashtable turns:** `ConvertFrom-Json` produces `PSCustomObject` graphs, while newly appended turns are hashtables (`@{ role = ...; parts = ... }`). Subsequent helpers (`Invoke-GemmaContextCompaction`, `Remove-GemmaConsumedImages`, `ConvertTo-GemmaBoundedToolOutputs`) mutate or rebuild turn objects assuming uniform structure.
+
+
+
+---
+
+### GitHub-Style Engineering Issue & Patch Specification
+
+```markdown
+## Title
+fix(core): repair turn grouping, Ctrl+C stream interruption, proactive trim index drift, and .clear session reset in gemma-lite.ps1
+
+## Environment
+- OS: Windows 7 (x64)
+- Shell: Windows PowerShell 5.1 (.NET Framework 4.x)
+- Target file: `gemma-lite.ps1`
+
+## Problem Summary
+The core execution loop in `gemma-lite.ps1` has architectural and state-management bugs across turn construction, interruption/recovery, and session reset:
+1. Static functions (`Invoke-GemmaScreenshotTool`) and `$functionDeclarations` are recreated on every iteration of `while ($true)`.
+2. Parallel tool calls in a single round each create a separate `user` turn instead of grouping all `functionResponse` (and screenshot `inline_data`) parts into a single `user` turn for that round.
+3. `Ctrl+C` is not polled during `Invoke-GemmaSseStream` or `Invoke-GemmaAntigravityStream`, preventing clean stream cancellation and turn rollback.
+4. Proactive context trimming (`Invoke-GemmaHistoryTrim`) removes items from index `0` of `$Contents` without adjusting `$roundStartCount` / `$turnStartCount` before rolling back to `$roundStartCount` and retrying.
+5. `.clear` / `clear` uses `-eq` instead of `-ieq` and does not clear `$script:ToolMemory` or reset `$script:LastPromptTokens` / `$script:CurrentTurnAllowAll`.
+6. `.save` assumes `$lastModelTurn.parts[0].text` exists without checking for text parts across the model turn's parts.
+
+## Acceptance Criteria
+- [ ] Move `Invoke-GemmaScreenshotTool` and static `$functionDeclarations` construction outside `while ($true)`; keep only per-turn state inside the turn loop.
+- [ ] Group all `functionResponse` parts (and any screenshot `inline_data` parts) from a single tool round into **one** `@{ role = "user"; parts = ... }` turn.
+- [ ] Support `Ctrl+C` interruption during SSE/Antigravity streaming by polling `[Console]::KeyAvailable` when `$canReadConsoleKeys` is `$true`, aborting/closing the request/stream, and throwing a cancellation error that triggers `Rollback-MiraTurn -History $Contents -StartCount $turnStartCount`.
+- [ ] Track removed leading turns in `Invoke-GemmaHistoryTrim` (or adjust `$roundStartCount` and `$turnStartCount` by the exact number of removed turns) so proactive trim + retry never drops valid current-turn entries or uses stale indices.
+- [ ] Make `clear` / `.clear` matching case-insensitive (`-ieq`), clear `$script:ToolMemory`, and reset `$script:LastPromptTokens = 0` and `$script:CurrentTurnAllowAll = $false`.
+- [ ] Update `.save` to extract text from text parts (`$p.text` where `-not $p.thought`) rather than blindly indexing `.parts[0].text`.
+
+## Suggested Patches (PowerShell 5.1)
+
+### Patch 1: Group Tool Round Responses into One `user` Turn
+In the `foreach ($call in $functionCalls)` block inside `while ($toolLoop)`:
+
+```powershell
+                $modelToolTurn = @{
+                    role  = "model"
+                    parts = $modelParts
+                }
+                [void]$Contents.Add($modelToolTurn)
+
+                $roundToolParts = New-Object System.Collections.Generic.List[object]
+
+                foreach ($call in $functionCalls) {
+                    $toolName = [string]$call.name
+                    $toolResult = $null
+
+                    switch ($toolName) {
+                        # ... existing tool execution arms setting $toolResult ...
+                    }
+
+                    if ($null -eq $toolResult) {
+                        $toolResponseValue = @{}
+                    } elseif ($toolResult -is [System.Collections.IDictionary] -or $toolResult -is [pscustomobject]) {
+                        $toolResponseValue = $toolResult
+                    } else {
+                        $toolResponseValue = @{ result = [string]$toolResult }
+                    }
+
+                    $functionResponse = @{
+                        name     = $toolName
+                        response = $toolResponseValue
+                    }
+
+                    if ($null -ne $call.id -and -not [string]::IsNullOrEmpty([string]$call.id)) {
+                        $functionResponse.id = [string]$call.id
+                    }
+
+                    [void]$roundToolParts.Add(@{ functionResponse = $functionResponse })
+
+                    if ($toolName -eq 'screenshot' -and $null -ne $toolResult.image -and -not [string]::IsNullOrWhiteSpace([string]$toolResult.image.data)) {
+                        [void]$roundToolParts.Add(@{
+                            inline_data = @{
+                                mime_type = [string]$toolResult.image.mime_type
+                                data      = [string]$toolResult.image.data
+                            }
+                        })
+                    }
+                }
+
+                if ($roundToolParts.Count -gt 0) {
+                    [void]$Contents.Add(@{
+                        role  = "user"
+                        parts = @($roundToolParts.ToArray())
+                    })
+                }
+
+                continue
+
+```
+
+### Patch 2: Adjust Turn/Round Boundaries After Proactive Trim
+
+Before proactive trimming in `while ($toolLoop)`, record `$countBeforeTrim = $Contents.Count` and subtract `$removedCount` from `$roundStartCount` and `$turnStartCount` (clamped at `0`):
+
+```powershell
+            $preEstimateTokens = [int]($preEstimateChars / 4.0)
+            if ($preEstimateTokens -gt $MIRA_CONTEXT_TOKEN_BUDGET) {
+                $prunedPre = Invoke-GemmaContextCompaction -KeepRecentTurns 6
+                $imgDroppedPre = if (Get-Command Remove-GemmaConsumedImages -ErrorAction SilentlyContinue) { Remove-GemmaConsumedImages -History $Contents -FromIndex ([Math]::Max(0, $turnStartCount)) } else { 0 }
+                $countBeforeTrim = $Contents.Count
+                $trimmedPre = Invoke-GemmaHistoryTrim -History $Contents -BudgetTokens $MIRA_CONTEXT_TOKEN_BUDGET -KeepRecentTurns 4
+                $actualRemoved = [Math]::Max(0, ($countBeforeTrim - $Contents.Count))
+                if ($actualRemoved -gt 0) {
+                    $roundStartCount = [Math]::Max(0, $roundStartCount - $actualRemoved)
+                    $turnStartCount  = [Math]::Max(0, $turnStartCount - $actualRemoved)
+                }
+                if ($prunedPre -gt 0 -or $imgDroppedPre -gt 0 -or $actualRemoved -gt 0) {
+                    Write-Host "[Context] Prompt estimate ~$preEstimateTokens tokens exceeds the $MIRA_CONTEXT_TOKEN_BUDGET budget. Compacted $prunedPre tool result(s), dropped $imgDroppedPre image(s), trimmed $actualRemoved oldest turn(s) before sending." -ForegroundColor DarkCyan
+                    while ($Contents.Count -gt $roundStartCount) { $Contents.RemoveAt($Contents.Count - 1) }
+                    continue
+                }
+            }
+
+```
+
+### Patch 3: Poll `Ctrl+C` During Streaming Read Loops
+
+In `Invoke-GemmaSseStream` and `Invoke-GemmaAntigravityStream`, check for `Ctrl+C` while waiting on `$streamSpinnerTask` (when console input is not redirected) and abort the `$request` / close `$response` cleanly:
+
+```powershell
+            while (-not $streamSpinnerTask.IsCompleted) {
+                $canPollKeys = $false
+                try { $canPollKeys = (-not [Console]::IsInputRedirected) } catch { $canPollKeys = $false }
+                if ($canPollKeys -and [Console]::KeyAvailable) {
+                    $k = [Console]::ReadKey($true)
+                    if ($k.Key -eq [ConsoleKey]::C -and (($k.Modifiers -band [ConsoleModifiers]::Control) -ne 0)) {
+                        try { $request.Abort() } catch {}
+                        try { $response.Close() } catch {}
+                        throw [System.OperationCanceledException]::new("Request cancelled by user (Ctrl+C).")
+                    }
+                }
+                if (-not $streamGotLine -and -not $streamSpinnerActive) {
+                    try { [Console]::ForegroundColor = 'DarkGray'; [Console]::Write(("`r" + $streamSpinnerFrames[$streamSpinnerIdx % 4] + '  ' + [math]::Round($streamSpinnerSw.Elapsed.TotalSeconds,1) + 's ')) } catch { }$streamSpinnerActive = $true$streamSpinnerIdx++
+                }
+                Start-Sleep -Milliseconds 150
+            }
+
+```
+
+Also ensure that if `$_.Exception -is [System.OperationCanceledException]` (or message matches `cancelled by user \(Ctrl\+C\)`), the streaming fallback block does **not** retry with a blocking request.
+
+### Patch 4: Case-Insensitive `.clear` Reset & Safe `.save` Extraction
+
+```powershell
+    if ($trimmedInput -ieq "clear" -or $trimmedInput -ieq ".clear") {
+        $Contents.Clear()
+        if ($null -ne$script:ToolMemory) { $script:ToolMemory.Clear() }$script:LastPromptTokens = 0
+        $script:CurrentTurnAllowAll =$false
+        Clear-Host
+        Write-Host "History reset.`n" -ForegroundColor Yellow
+        continue
+    }
+
+```
+
+And for `.save` / `save`:
+
+```powershell
+    if ($trimmedInput -ieq "save" -or $trimmedInput -ieq ".save") {
+        if ($Contents.Count -gt 0) {
+            $lastModelTurn = $Contents | Where-Object { $_.role -eq "model" } | Select-Object -Last 1
+            if ($lastModelTurn -and $lastModelTurn.parts) {
+                $textParts = @(
+                    $lastModelTurn.parts | Where-Object {
+                        $null -ne $_ -and -not [string]::IsNullOrWhiteSpace([string]$_.text) -and (-not $_.thought)
+                    } | ForEach-Object { [string]$_.text }
+                )
+                if ($textParts.Count -gt 0) {
+                    Save-GeminiCodeBlocks -Text ($textParts -join "`n`n")
+                } else {
+                    Write-Host "`n[No text content found in the last model turn]" -ForegroundColor Yellow
+                }
+            } else {
+                Write-Host "`n[No model reply found to extract code from]" -ForegroundColor Yellow
+            }
+        } else {
+            Write-Host "`n[Conversation history is empty]" -ForegroundColor Yellow
+        }
+        continue
+    }
+
+```
+But :save seems bug, it works like command in tui prompt, we should keep only dot style command `.save`
+
+

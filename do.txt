@@ -1,0 +1,79 @@
+
+
+## 1. Critical & High-Severity Issues
+
+### A. Model Variable Shadowing and Scope Divergence (`$MODEL` vs. `$script:MODEL`)
+
+* **Where:** Top-level initialization (`$MODEL = $MIRA_DEFAULT_MODEL`), `Invoke-GeminiModelSwitcher` (`$script:MODEL = ...`), `ConvertTo-GemmaNvidiaPayload` (`model = $script:MODEL`), `Build-GeminiPayload` (`$script:MODEL -match ...`), and the main request loop (`model = $MODEL` in the Antigravity request envelope and `$url = ".../models/$MODEL`:generateContent"` in the Gemini API branch).
+
+
+* **Impact:** While `$MODEL` at script top level resolves to script scope in standalone execution, `.model` updates `$script:MODEL` while the Antigravity envelope and Gemini REST URL read `$MODEL`. If `$MODEL` is shadowed in an outer/calling frame when dot-sourced or called from another scope, model switches via `.model` can diverge from the model sent over the wire. * **Fix:** Standardize on `$script:MODEL` across payload builders, request envelopes, URLs, and status bars.
+
+
+
+### B. Mutable `$script:_agy*` State, Uncleaned Cleanup Paths, and URL/JSON-Array Parsing in `Invoke-GemmaAntigravityStream` * **Where:** `Invoke-GemmaAntigravityStream` and `$processChunk`
+
+.
+
+* **Impact:**
+* `$script:_agyReason`, `$script:_agyAnswer`, `$script:_agyCalls`, `$script:_agyUsage`, `$script:_agyFinish`, `$script:_agyGrounding`, `$script:_agyPrintedAnswer`, `$script:_agyPrintedReason`, and `$script:_agyLastPartWasThought` are mutated in script scope and are neither reset at entry nor cleaned up in a `finally` block if an exception or `Ctrl+C` aborts the stream. `Show-GemmaThoughtTicker` can also remain active (`$script:GemmaTickerActive`) after a mid-stream failure.
+
+
+* `$script:_agySig` is initialized to `$null` and never read, while `$script:_agyPrintedAnswer`, `$script:_agyPrintedReason`, and `$script:_agyLastPartWasThought` are written without being consumed. * `catch { return }` in `$processChunk` silently discards malformed JSON chunks without diagnostic output even when `$script:VerboseOutput` is enabled. * `$agyStreamUrl = $url -replace ':generateContent$', ':streamGenerateContent?alt=sse'` assumes `:generateContent` is at the end of `$url` without query parameters. * In non-SSE JSON-array mode, skipping blank lines or lines matching `[` before character-by-character brace/string tracking can alter reconstructed multi-line string literals if a string contains an empty line or a `[` line. * **Fix:** Initialize and reset `$script:_agy*` variables on entry and clean them up in a `finally` block (including finalizing any active thought ticker), log malformed JSON frames when `$script:VerboseOutput` is active, substitute `:streamGenerateContent` before appending `alt=sse` cleanly, and process every character of every line for string/escape/brace tracking.  ### C. Turn History Corruption, Over-Aggressive Context Trimming, and In-Loop Function Redefinition * **Where:** Main `while ($true)` loop (final response turn assembly, proactive token check, and `Invoke-GemmaScreenshotTool` definition).
+
+
+
+
+* **Impact:**
+* At the end of a non-tool turn, `$modelTurn = @{ role = "model"; parts = @( @{ text = $reply } ) }` overwrites `$modelParts` with a single plain-text part, discarding structured parts, thought parts, or metadata such as `thoughtSignature` from `$Contents` and `.exportsession`.
+
+
+* Proactive budget trimming (`$preEstimateTokens -gt$MIRA_CONTEXT_TOKEN_BUDGET`) estimates raw `$Contents` (including base64 lengths and unprojected tool outputs) rather than the request projection produced by `Build-GeminiPayload`, and rolls back to `$roundStartCount` before retrying (`continue`), which can drop early turns prematurely based on an overestimate.
+
+
+* `function Invoke-GemmaScreenshotTool` is defined inside the `while ($true)` loop after user input handling instead of once at script scope alongside the other tools. * **Fix:** Preserve structured parts when recording the final model turn in `$Contents`, align token estimation with bounded request projections, and move `Invoke-GemmaScreenshotTool` outside the `while ($true)` loop to script scope.  ### D. Streaming & Payload Translation Edge Cases (`Invoke-GemmaSseStream`, `ConvertTo-GemmaNvidiaPayload`, Blocking Runspace) * **Where:** `Invoke-GemmaSseStream`, `ConvertTo-GemmaNvidiaPayload`, and the `Invoke-RestMethod` runspace block. * **Impact:** * In `Invoke-GemmaSseStream`, array-valued `delta.content` joins `[string]$_` directly instead of reading `.text` from structured content objects, `Show-GemmaThoughtTicker -Finalize -NewLine` runs unconditionally at completion even when no thought output was rendered, and `$toolCalls.Keys \vert{} Sort-Object` sorts numeric tool indices as strings (`"10"` before `"2"`). * In `ConvertTo-GemmaNvidiaPayload`, synthesized `'call_' + $callSeq` IDs on `model` `functionCall` parts may not align with `functionResponse` parts that lack a matching `id`, and a whitespace-only `$textContent` when `$toolCalls.Count -gt 0` passes truthiness checks instead of becoming `$null`. * In the blocking runspace error handler, deeply nested exceptions or empty `Exception.Message` values can produce sparse fallback messages, and `WebException` vs. PowerShell 7 `HttpResponseException` nesting differs across PowerShell versions. * **Fix:** Extract `.text` from structured array items in `Invoke-GemmaSseStream`, sort numeric tool keys as `[int]`, finalize the thought ticker only when thought text was emitted, check `[string]::IsNullOrWhiteSpace($textContent)` in `ConvertTo-GemmaNvidiaPayload`, and harden exception message/status extraction across runspace failures.
+
+
+
+
+
+### E. Path Validation Mismatch in `Invoke-GemmaEditFileTool` and Brittle Bing HTML Scraping
+
+* **Where:** `Invoke-GemmaEditFileTool` and `Invoke-GemmaFallbackWebSearch`.
+
+
+* **Impact:**
+* `Invoke-GemmaEditFileTool` rejects leading backslashes with `if ($Path.StartsWith('\')) { return "ERROR: absolute paths are not allowed." }` even though the `edit_file` tool declaration states paths can be relative to the current working directory or absolute (and `[System.IO.Path]::Combine($rootFull, ...)` handles drive-rooted paths before the `$withinRoot` boundary check). In addition, temp file creation (`$tmp`) is not wrapped in a `try/finally` cleanup if `Move-Item` fails, and regex matching on large files has higher overhead than `IndexOf` scanning.
+
+
+* `Invoke-GemmaFallbackWebSearch` relies on `Invoke-RestMethod` against `bing.com` and regex/base64 extraction (`<li class="b_algo"...>` and `u=a1...`), which breaks on Bing markup changes, anti-bot/consent pages, or invalid padding (`Length % 4 == 1`) and can report unparseable results as general fallback failure.
+
+
+
+
+* **Fix:** Align `Invoke-GemmaEditFileTool` path handling with `[System.IO.Path]::IsPathRooted($Path)` and workspace root containment, clean up `$tmp` in a `try/finally` block, and use `Invoke-WebRequest -UseBasicParsing` with clearer diagnostics for non-HTML or blocked search responses.  ---  ## 2. Medium-Severity Bugs & State/UI Hazards  * **Session Export/Import Type & Depth Mismatches (`.exportsession` / `.loadsession`):** `.exportsession` serializes `$Contents` with `ConvertTo-Json -Depth 10` and hardcodes `SessionName = "Mira"` rather than `$sessionName`. `.loadsession` deserializes JSON into `[PSCustomObject]` turns/parts rather than `[hashtable]` turns/parts, causing inconsistent object shapes when functions like `Invoke-GemmaContextCompaction` or `Remove-GemmaConsumedImages` replace entries with hashtables, or when `ConvertTo-GemmaBoundedToolOutputs` checks `$resp -is [System.Collections.IDictionary]`. Increasing `-Depth` (e.g., `30`), setting `SessionName = $sessionName`, and normalizing loaded turns/parts prevents these discrepancies. * **Tool Declaration Gating for `get_tool_output`:** `get_tool_output` is currently added to `$functionDeclarations` only inside `if ($script:AgenticWebSearchEnabled -and (Test-Path -LiteralPath (Get-AntigravityTokenPath)))`, even though `Save-GemmaToolOutput` writes large `run_powershell` and `quick_web` outputs to disk for any provider (`nvidia`, `gemini`, `antigravity`). Declaring `get_tool_output` whenever tool memory is enabled allows non-Antigravity sessions to page offloaded outputs. * **Console Line Editor, Paste Burst, Status Bar, and `!` Command Isolation (`Read-GemLineConsole`, `Write-GemmaPinnedStatusBar`, `Clear-GemmaPinnedStatusBar`):** * Multi-match Tab completion mixes `You: `, `>  `, and `> ` prompt prefixes, and scrolling near `[Console]::BufferHeight` can cause `$row` drift or cursor misplacement if scroll offsets are not tracked.
+
+
+* During burst paste in `Read-GemLineConsole`, stripping stray `\r` characters (`-replace "`r", ""`) across the whole buffer keeps LF line indexing accurate[cite: 6, 7]. In `Get-GemFiles`, resolving `~`via`Get-AntigravityHomeDirectory`or`[Environment]::GetFolderPath('UserProfile')`is safer than`$env:USERPROFILE` alone.
+
+
+* `Clear-GemmaPinnedStatusBar` reads `$origLeft` and `$origTop` without restoring the cursor position.
+
+
+* Running `!` commands via `Invoke-Expression` executes in the main script scope and appends a `user` history entry even for local shell commands. Running `!` commands in an isolated scope and keeping local-only command notes out of model history unless requested avoids variable collisions and history clutter.
+
+
+
+
+* **Context Compaction & Shorthand Provider Switching:** `Invoke-GemmaContextCompaction` mutates script-scope `$Contents` directly instead of accepting `[System.Collections.ArrayList]$History` like `Rollback-MiraTurn`, `Remove-GemmaConsumedImages`, and `Invoke-GemmaHistoryTrim`. `Resolve-GemmaModelShorthand` temporarily mutates `$script:Provider` while fetching models, and `Build-GeminiPayload` has a redundant `ConvertTo-GemmaBoundedContents` fallback after `ConvertTo-GemmaRequestContents`.
+
+
+
+---
+
+## 3. Low-Severity Polish & Hardening Notes
+
+* **System Prompt Text:** `$MIRA_DEFAULT_SYSTEM_PROMPT` contains `"You Professional assistant..."` (missing verb/article) and `adult speech` with literal backticks inside a double-quoted here-string.
+
+
+* **File & TLS Defaults:** `Save-GeminiCodeBlocks` calls `Set-Content -Path $fileName` instead of `Set-Content -LiteralPath $fileName`, and `[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12` overwrites `SecurityProtocol` directly rather than combining flags when supported.

@@ -1,0 +1,109 @@
+This `gemma-lite` script packs a large amount of capability—multi-provider routing (`nvidia`, `antigravity`, `gemini`), SSE + JSON-array streaming, thought tickers, bounded media/tool outputs, tool-memory offload, `A/W/D` approval prompts, a custom `ConsoleHost` line editor, and session/skill management—into a single PowerShell 5.1 script.
+
+Because of how many subsystems interact in one file, several concrete bugs and subtle state/serialization hazards appear across model switching, streaming, tool execution, context compression, and the console UI.
+
+---
+
+## 1. Critical & High-Impact Bugs
+
+### A. Model-variable shadowing: `$script:MODEL` vs. `$MODEL`
+
+* **Where:** `Invoke-GeminiModelSwitcher` writes `$script:MODEL = ...`, while the request loop reads `$MODEL` (`$url = ".../models/$MODEL:generateContent"`, `model = $MODEL` in Antigravity envelope).
+* **Why it's a bug:** In PowerShell, `$MODEL` at script top level is a script-scope variable, so reading `$MODEL` inside functions/loops resolves to script scope *unless* a local variable shadows it or a module/scope boundary is crossed—except `Invoke-GemmaNvidiaPayload` reads `$script:MODEL` while the request loop reads `$MODEL`! If `$MODEL` is ever assigned inside a nested scope or if any code mutates one without the other, provider payloads and status bars can diverge. Even more noticeably, `.model` switches `$script:MODEL`, whereas the status bar / payload paths mix `$script:MODEL` and `$MODEL`.
+* **Fix:** Pick one canonical variable (`$script:MODEL`) everywhere and use it consistently in payloads, URLs, and status display.
+
+### B. `Invoke-GemmaAntigravityStream` mutates `$script:_agy*` globals and doesn't reset/clean up them
+
+* **Where:** `Invoke-GemmaAntigravityStream` creates `$script:_agyReason`, `$script:_agyAnswer`, `$script:_agyCalls`, `$script:_agyUsage`, `$script:_agyFinish`, `$script:_agyGrounding`, `$script:_agySig`, `$script:_agyPrintedAnswer`, `$script:_agyPrintedReason`, `$script:_agyLastPartWasThought`.
+* **Why it's a bug:**
+1. If an exception is thrown mid-stream (for instance, a mid-stream API error chunk or Ctrl+C), those `$script:_agy*` variables remain populated in script scope.
+2. In `$processChunk`, `$script:_agySig` is initialized to `$null` and never used, while `$script:_agyPrintedAnswer`, `$script:_agyPrintedReason`, and `$script:_agyLastPartWasThought` are written and never read.
+3. In `$processChunk`, `catch { return }` silently swallows any `ConvertFrom-Json` error on malformed or truncated frames without logging or tracking partial parse failures.
+
+
+* **Fix:** Wrap the streaming body in a `try / finally` that clears or removes `$script:_agy*` variables, remove unused `$script:_agySig`, and surface malformed JSON chunks when `$script:VerboseOutput` is enabled.
+
+### C. `Invoke-GemmaSseStream` reads `delta.content` array elements poorly and ignores `reasoning` vs. `reasoning_content` precedence cleanly
+
+* **Where:** `Invoke-GemmaSseStream` chunk parsing (`$delta.content`, `$delta.reasoning_content`, `$delta.reasoning`, `$chunk.usage`).
+* **Why it's a bug:**
+1. When `$delta.content` is an array of content blocks (OpenAI multimodal/structured delta format), `(@($delta.content) | ForEach-Object { [string]$_ }) -join ""` turns object elements into `"System.Management.Automation.PSCustomObject"` instead of extracting `.text` if present.
+2. When a provider sends a final usage-only chunk where `choices` is empty (`@($chunk.choices).Count -eq 0`), `$chunk.usage` is captured—good—but if `choices[0].delta` has `tool_calls` split across chunks with `index` missing or `0`, sorting by `($toolCalls.Keys | Sort-Object)` sorts strings (`"10"` before `"2"`), not integers!
+
+
+* **Fix:** Extract `$item.text` when array elements have a `text` property, and sort numeric tool indices as `[int]` (`$toolCalls.Keys | ForEach-Object { [int]$_ } | Sort-Object`) when keys are numeric.
+
+### D. `Invoke-GemmaEditFileTool` has a path check mismatch and a silent regex/literal nuance
+
+* **Where:** `Invoke-GemmaEditFileTool`.
+* **Why it's a bug:**
+1. The `edit_file` tool schema says: *"File path to edit, relative to the current working directory or absolute."* Yet `Invoke-GemmaEditFileTool` has:
+```powershell
+if ($Path.StartsWith('\')) { return "ERROR: absolute paths are not allowed." }
+
+```
+
+
+On Windows, `\foo\bar.ps1` is a root-relative path on the current drive, while `C:\foo\bar.ps1` is a full path that gets passed to `[System.IO.Path]::Combine($rootFull, 'C:\foo\bar.ps1')`—which in .NET *discards* `$rootFull` and returns `C:\foo\bar.ps1`, which then fails `$withinRoot` unless inside `$rootFull`. Using `[System.IO.Path]::IsPathRooted($Path)` makes the behavior explicit and consistent with the tool description (or explicitly documenting workspace-relative only if that is intended).
+2. `$count = ([regex]::Matches($normText, [regex]::Escape($normOld))).Count` works for exact substring counting, **except** if `$normOld` contains `\r` or `\n` after normalization (`-replace "`r`n", "`n"`), `[regex]::Escape`escapes`\n` safely, which is fine, but for very large files regex matching is slower and allocates match collections unnecessarily compared to index scanning.
+
+
+
+### E. `Invoke-GemmaFallbackWebSearch` (Bing HTML scraping) is brittle and unauthenticated
+
+* **Where:** `Invoke-GemmaFallbackWebSearch`.
+* **Why it's a bug:** Scraping `[https://www.bing.com/search](https://www.bing.com/search)` via regex (`<li class="b_algo"...>`) is fragile against Bing markup changes, consent/interstitial pages, regional redirects, and rate limiting. When Bing returns an anti-bot or interstitial page, it throws `"Fallback search engine returned no parseable results..."` and triggers a fallback message claiming results were not verified live—even though the failure was HTML scraping breakage.
+* **Fix:** Keep it clearly labeled as best-effort/fragile, and consider handling HTTP 429/503 or non-HTML/challenge responses with clear diagnostics.
+
+---
+
+## 2. Medium-Severity Bugs & Subtle Edge Cases
+
+### 1. `Read-GemLineConsole` redraw & prompt inconsistency
+
+* **Multi-line `Redraw` cursor calculation:**
+When `$lines` has multiple lines, `Redraw` computes `$cursorRow = [Math]::Min($row + $rowOffsets[$lineIndex] + $cursorRowOffset, [Console]::BufferHeight - 1)`. If the buffer scrolls because `$row + $totalRows` approaches `[Console]::BufferHeight`, `$row` is not adjusted for terminal scroll, which can cause `SetCursorPosition` to overwrite lines above the prompt or clip at the bottom of the buffer.
+* **Inconsistent prompt prefix in completion output:**
+Some branches print ``r`n> ` or ``r`nYou:` when listing multiple completions (`.model`, `.skill`, `.file`, `.grounding`), while the prompt itself is `> `. Standardizing on ``r`n> ` keeps visual output uniform.
+* **Paste burst draining:**
+In the paste loop, `if ($pk.KeyChar -eq [char]10 -and$b.EndsWith("`n")) { continue }`skips an LF if the buffer already ends with`\n`, which works for `\r\n`pairs *only* if the`\r`was already converted or stripped—if a pasted string has`\n\n`(blank line), the second`\n`is not skipped, which is good, *unless*`$b`had a trailing`\n` from earlier editing before pasting.
+
+### 2. `.loadsession` deserializes `Contents` as `PSCustomObject`s instead of hashtables
+
+* **Where:** `.loadsession` handler (`$loadedData = $jsonContent | ConvertFrom-Json`).
+* **Why it's a bug:** Newly created turns in `$Contents` are hashtables (`@{ role = 'user'; parts = ... }`), whereas turns loaded from JSON via `ConvertFrom-Json` are `PSCustomObject` instances. Downstream functions check both (`$part -is [System.Collections.IDictionary]` and `.PSObject.Properties`), which handles many paths—**except** `Invoke-GemmaContextCompaction` where `$Contents[$i] = @{ role = 'user'; parts = $parts }` rewrites a turn as a hashtable, or code expecting hashtable `.Contains(...)` on deserialized objects. Keeping a single consistent representation (or normalizing loaded turns into hashtables) avoids subtle type differences between live and reloaded sessions.
+
+### 3. `Invoke-GemmaPowerShellTool` and `!` command execution use `Invoke-Expression`
+
+* **Where:** `Invoke-GemmaPowerShellTool` and the `!` handler in the main loop.
+* **Why it's a bug:** Running arbitrary strings via `Invoke-Expression` inside the session process means:
+* Any command that modifies session state (`Set-Location`, `$ErrorActionPreference`, environment variables, loaded assemblies/types) persists in the host session.
+* For `!` local commands, `Invoke-Expression $commandToRun 2>&1 | Out-String` runs in the main script scope, so any variable assignments in `!` (like `$x = 1`) mutate variables in the main chat script (`$Contents`, `$MODEL`, `$turnStartCount`, etc.)!
+
+
+* **Fix:** For `!` commands, run inside a scriptblock/child scope or isolate local variables so accidental variable collisions (`$i`, `$line`, `$text`, `$response`) cannot clobber loop/state variables in the main script.
+
+### 4. `get_tool_output` is gated behind `AgenticWebSearchEnabled` and Antigravity token existence
+
+* **Where:** Function declaration block (`if ($script:AgenticWebSearchEnabled -and (Test-Path -LiteralPath (Get-AntigravityTokenPath)))`).
+* **Why it's a bug:** `Save-GemmaToolOutput` offloads large `run_powershell` and `quick_web` outputs for *any* provider (including `nvidia` and `gemini` without Antigravity OAuth), telling the model to call `get_tool_output`. If the user isn't signed into Antigravity OAuth, `get_tool_output` isn't even declared to the model!
+* **Fix:** Declare `get_tool_output` independently of Antigravity OAuth whenever tool memory is enabled (`$MIRA_TOOL_MEMORY_MAX_BYTES -gt 0`).
+
+### 5. `ConvertTo-GemmaRequestContents` vs. `ConvertTo-GemmaBoundedContents`
+
+* **Where:** `Build-GeminiPayload` calls `ConvertTo-GemmaRequestContents`, then checks `if ($boundedContents -isnot [object[]] -and $boundedContents -isnot [System.Array])` and calls `ConvertTo-GemmaBoundedContents`.
+* **Why it's a bug:** `ConvertTo-GemmaRequestContents` always returns `@($newContents.ToArray())` (an array) when images exist, or `$ContentsObject` when none exist. Calling `ConvertTo-GemmaBoundedContents` only on non-arrays means if `$ContentsObject` was a single object or non-array, it runs a second pass with slightly different stub text (`'attached image'` vs `'image from an earlier step'`). Simplifying to one clear bounding pipeline reduces confusion and maintenance overhead.
+
+### 6. System prompt polish & redundant/stale lines
+
+* `$MIRA_DEFAULT_SYSTEM_PROMPT` starts with `"You Professional assistant. Speak short, precise, no nonsense."` (missing verb `"are"` / article `"a"`), and includes `"NSFW and `adult speech` isn't prohibited!"` with literal backticks inside a double-quoted here-string (in PowerShell double-quoted strings, backticks are escape characters, not literal markdown). Cleaning up the wording and removing unintended backticks makes the system instruction cleaner.
+
+---
+
+## 3. Summary of Quick Wins Before Running
+
+1. **Unify `$script:MODEL`** across model switcher, payloads, URLs, and status bar.
+2. **Clean up `$script:_agy*` variables** in a `finally` block in `Invoke-GemmaAntigravityStream` and sort numeric `tool_calls` indices as `[int]`.
+3. **Decouple `get_tool_output` declaration** from Antigravity OAuth so large-output pagination works on `nvidia` and `gemini` too.
+4. **Isolate `!` local command execution** from script-loop variables so local commands can't accidentally overwrite main-loop variables.
+5. **Fix `[System.IO.Path]::IsPathRooted($Path)`** handling in `Invoke-GemmaEditFileTool` so tool docs and code match.

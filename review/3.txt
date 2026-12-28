@@ -1,0 +1,157 @@
+### 1. Critical & High-Severity Bugs
+
+#### A. History & Context Corruption in the Main Loop
+
+1. **Final turn overwrites `$Contents` with plain text and loses `thoughtSignature` / `functionCall` / structured parts:** * Near the end of the turn, you build `$reply = Normalize-MiraReply ((@($thoughtDisplayParts) + @($answerDisplayParts)) -join "`n")` and append:
+```powershell
+$modelTurn = @{ role = "model"; parts = @( @{ text = $reply } ) }
+[void]$Contents.Add($modelTurn)
+
+```
+
+
+* When there were no tool calls (`$functionCalls.Count -eq 0`), `$modelParts` may have contained structured parts, thought parts, or parts with `thoughtSignature` / metadata. Replacing the whole model turn with a single `@{ text = $reply }` drops structural fidelity from `$Contents` (which also affects `.exportsession` and subsequent turns). Even more importantly, in `-e` (`$script:CommandMode`), `$reply` is normalized and stripped of markdown fences, yet still recorded into `$Contents`.
+
+
+2. **Proactive context-budget trimming rolls back to `$roundStartCount` instead of `$turnStartCount` and can lose the current user prompt:**
+* Inside the `try` block of the proactive token check:
+```powershell
+while ($Contents.Count -gt $roundStartCount) { $Contents.RemoveAt($Contents.Count - 1) }
+continue
+
+```
+
+
+* On round 1, `$roundStartCount` is `$turnStartCount + 1` (right after adding `$userTurn`). Rolling back to `$roundStartCount` keeps `$userTurn`, which is fine on round 1, *except* `Invoke-GemmaHistoryTrim` removes from index `0` (`$History.RemoveAt(0)`). If `$Contents` has few turns or large entries, `Invoke-GemmaHistoryTrim` can drop turns while `$preEstimateTokens` is computed over the *unbounded* `$Contents` rather than the actual request projection (`Build-GeminiPayload`). Because `Build-GeminiPayload` already stubs older tool outputs and older/consumed images, estimating raw `$Contents` overestimates actual wire tokens and can prematurely drop early conversation turns.
+
+
+3. **Duplicate `Invoke-GemmaScreenshotTool` definition inside the `while ($true)` loop:**
+* `function Invoke-GemmaScreenshotTool` is redefined on *every iteration* of the main `while ($true)` loop. While harmless functionally, redefining functions inside a hot interactive loop adds unnecessary overhead and clutter in PowerShell. Move it to top-level script scope alongside `Invoke-GemmaPowerShellTool` and `Invoke-GemmaEditFileTool`.
+
+
+
+---
+
+#### B. Streaming & Provider Protocol Bugs
+
+4. **Antigravity streaming mutates `$script:_agy*` globals and doesn't reset or isolate per-request state:**
+* `Invoke-GemmaAntigravityStream` writes to `$script:_agyReason`, `$script:_agyAnswer`, `$script:_agyCalls`, `$script:_agyUsage`, `$script:_agyFinish`, `$script:_agyGrounding`, `$script:_agyPrintedAnswer`, `$script:_agyPrintedReason`, and `$script:_agyLastPartWasThought`.
+* None of these `$script:_agy*` variables are reset before the function starts or cleaned up in `finally`. If a stream throws mid-flight or a caller inspects state after a failure, stale `StringBuilder`s and lists remain in script scope.
+* Also notice in `Invoke-GemmaAntigravityStream`:
+```powershell
+$agyStreamUrl = $url -replace ':generateContent$', ':streamGenerateContent?alt=sse'
+
+```
+
+
+If `$url` ever has query parameters or doesn't match `:generateContent$` literally, `:replace` won't substitute cleanly. Use `[regex]::Replace($url, ':generateContent(?=$|\?)', ':streamGenerateContent')` and append `?alt=sse` (or `&alt=sse` if `?` is already present).
+
+
+5. **Non-SSE JSON-array fallback in `Invoke-GemmaAntigravityStream` tracks string/brace state line-by-line rather than character-by-character:**
+* In the `else` branch (JSON-array streaming), you append `$line` and iterate over `$trimmed.ToCharArray()`. Because you skip lines where `$trimmed.Length -eq 0` or `$trimmed -eq '[' -and $depth -eq 0`, if a multi-line string literal ever contains an empty line or a line equal to `[`, skipping it alters the reconstructed JSON payload. Walking `$line.ToCharArray()` while updating `$inString` and `$escaped` on every character (including blank lines) is much safer.
+
+
+6. **NVIDIA NIM `ConvertTo-GemmaNvidiaPayload` and `Invoke-GemmaSseStream` tool-call ID & content edge cases:**
+* In `ConvertTo-GemmaNvidiaPayload`, when a `model` turn has `functionCall` parts without an `id`, you synthesize `'call_' + $callSeq`. If the `functionResponse` in the next `user` turn does not already have a matching `id`, `tool_call_id` can be empty (`""`), which OpenAI-compatible/NIM chat completion endpoints frequently reject.
+* In `ConvertTo-GemmaNvidiaPayload`:
+```powershell
+if ($textContent -or $toolCalls.Count -eq 0) { $msg.content = $textContent } else { $msg.content = $null }
+
+```
+
+
+When `$toolCalls.Count -gt 0` and `$textContent` is empty, setting `$msg.content = $null` works for many OpenAI-compatible APIs, while some strict schemas prefer omitting `content` or using `""` when no text was emitted alongside tool calls. Also, if `$GeminiPayload.tools` has multiple entries or `$GeminiPayload.tools[0].functionDeclarations` is empty, iterating `@($GeminiPayload.tools)` safely handles any tool declaration structure.
+* In `Invoke-GemmaSseStream`, when `delta.tool_calls` arrives with multiple tool calls, sorting keys via `$toolCalls.Keys | Sort-Object` sorts *strings* lexicographically (`"10"` before `"2"` if there are 10+ tool calls). Sorting numerically when keys parse as `[int]` prevents out-of-order tool call assembly on multi-tool responses.
+
+
+7. **Blocking runspace error handling has a subtle `WebException` / `HttpResponseMessage` / PS 5.1 vs. PS 7 mismatch:**
+* In PowerShell 5.1 (`Invoke-RestMethod` over `HttpWebRequest`), error responses throw `System.Net.WebException` where `.Exception.Response` is `[System.Net.HttpWebResponse]`. In PowerShell 7 (`HttpClient`), error responses often throw `HttpResponseException` or `WebException` with different exception nesting.
+* Furthermore, in your blocking runspace, when `$hasRunspaceError` is true and `$null -ne $endInvokeFailure`, you inspect `$responseObject` (`WebResponse`), print the error body, check for context-overflow 400s, and then execute:
+```powershell
+throw "$requestProviderLabel request failed with HTTP $failureStatus."
+
+```
+
+
+That throws a generic message *after* already printing the detailed response, which is fine, **except** in the `elseif ($null -eq $responseObject)` fallback path inside `if ($null -ne $endInvokeFailure)`: if `$responseException` is `null` or wrapped deeply, `$responseException.Message` could be empty.
+
+
+
+---
+
+#### C. File, Path, Command & Console Bugs
+
+8. **`Invoke-GemmaEditFileTool` path checks and temp file handling:**
+* `if ($Path.StartsWith('\')) { return "ERROR: absolute paths are not allowed." }` contradicts the tool schema description (*"relative to the current working directory or absolute"*). If you intend to allow paths inside the workspace or drive-qualified paths within the workspace root, check `[System.IO.Path]::IsPathRooted($Path)` explicitly and verify containment under `$rootFull` (accounting for trailing separator so `C:\work2` doesn't falsely match `C:\work`).
+* Using `"$full." + [guid]::NewGuid().ToString("N") + ".tmp-edit"` is much better than a static `.tmp-edit` name; wrap the write + `Move-Item` in a `try/finally` that removes `$tmp` if `Move-Item` fails so stray temp files don't accumulate.
+* When `$eol -eq "`r`n""`, `$newText = $newText -replace "`n", "`r`n"` is run *after* normalizing "`r`n" -> "`n"`. That works, provided `$normNew` didn't already contain "`r`n"` (which was normalized to "`n"` earlier), so all line endings become CRLF consistently.
+
+
+9. **Unquoted/unbounded `Invoke-Expression` in `!` and `Invoke-GemmaPowerShellTool`:**
+* In `!` (`$trimmedInput.StartsWith("!")`), `Invoke-Expression $commandToRun 2>&1 | Out-String` runs arbitrary commands directly without permission prompting. That is expected for an explicit `!` user escape hatch, **but** if `$commandToRun` fails with a non-terminating error or native stderr (`2>&1`), `Out-String` writes everything as one string. Also, `$userParts` records a note about local execution without adding the user's `!` command to `$Contents` unless the rest of the loop runs—wait: look closely at lines after `elseif` / `else` in the main loop!
+* **Check the `if / elseif / else` chain for `!`, `.text`, `.file`, `.diff`, `.shot`:**
+* `.cd`, `.clear`, `.skills`, `.skill`, `.auth`, `.verbose`, `.effort`, `.ask`, `.autopilot`, `.sse`, `.grounding`, `.model`, `.save`, `.exportsession`, `.loadsession` all hit `continue`, so they do **not** send a turn to the model.
+* `!`, `.text`, `.file`, `.diff`, `.shot`, and standard chat input do **not** `continue`—they fall through to adding `$userTurn` to `$Contents` and invoking the model! For `.text`, `.file`, `.diff`, and `.shot`, sending the attached file/diff/screenshot + prompt to the model is intentional. For `!`, adding `"Executed PowerShell Command: ... (output shown locally, not sent to the model)"` as a `user` turn every time you run a local `!` command adds noise to `$Contents` even when you just ran a quick local command like `!cls` or `!dir`.
+
+
+
+
+10. **Inconsistent prompts and tab-completion bugs in `Read-GemLineConsole` and PSReadLine block:**
+* In `Read-GemLineConsole`, multi-match completion sometimes prints `>  ` (extra space), sometimes `You: ` (different prompt label than `> `), and `$script:dummy = $null` inside `ShowChoices` is leftover scaffolding.
+* In `Get-GemFiles`:
+```powershell
+if ($x.StartsWith('~')) { $x = $env:USERPROFILE + $x.Substring(1) }
+
+```
+
+
+If `$env:USERPROFILE` is empty in a restricted environment, `$x` starts with `/...` or `\...`. Using `Get-AntigravityHomeDirectory` or `[Environment]::GetFolderPath('UserProfile')` is more reliable.
+* When pasting multi-line text in `Read-GemLineConsole`, the burst-drain loop converts CR/LF into ``n`, which works for multi-line prompts, **but** if someone pastes text containing `\r\n`, `$b.EndsWith("`r")`only checks the *end* of`$b`, not an isolated `\r`in the middle of a burst. Stripping stray`\r` characters (`-replace "`r", ""`) after draining keeps the buffer strictly LF-delimited so `Get-GemmaCursorLineCol`, `Get-GemmaLineNumberStart`, and `Get-GemmaLineNumberEnd` (which all split/index on ``n`) never miscalculate column offsets.
+
+
+11. **`Write-GemmaPinnedStatusBar` and `Clear-GemmaPinnedStatusBar` reference undefined or stale cursor state:**
+* In `Clear-GemmaPinnedStatusBar`, `$origLeft` and `$origTop` are read and never used, and `SetCursorPosition(0, $PinnedRow.Value)` moves the cursor to the status bar row and leaves it there instead of restoring `$origLeft, $origTop`. If called mid-output, that can displace subsequent console writes.
+
+
+12. **`.loadsession` deserializes JSON into `PSCustomObject`s rather than hashtables:**
+* When `.exportsession` saves `$Contents` (an `ArrayList` of hashtables), `ConvertTo-Json` serializes it, and `.loadsession` runs `ConvertFrom-Json`. Subsequent functions like `ConvertTo-GemmaBoundedToolOutputs`, `Repair-GemmaMessages`, and `Invoke-GemmaContextCompaction` check both `[System.Collections.IDictionary]` and `.PSObject.Properties`, which helps, **but** `Remove-GemmaConsumedImages` and `ConvertTo-GemmaRequestContents` replace mutated turns with `@{ role = ...; parts = ... }` hashtables, mixing `PSCustomObject` turns and `hashtable` turns in the same `$Contents` list. Standardizing turns on one representation (or consistently handling both everywhere) avoids subtle property-access mismatches.
+
+
+
+---
+
+### 2. Medium-Severity Issues & Hardening Improvements
+
+* **Model shorthand & cache collision across providers (`Resolve-GemmaModelShorthand`):**
+When switching to a new provider with `.model nvidia:qwen...`, `Resolve-GemmaModelShorthand` temporarily mutates `$script:Provider = $Provider` inside a `try/finally`. If `Get-GeminiModels` is called during a shorthand resolution and throws or triggers anything expecting the prior provider state, keep provider resolution isolated by passing `$Provider` explicitly to a provider-scoped model fetcher rather than mutating `$script:Provider`.
+* **Bing HTML scraping in `Invoke-GemmaFallbackWebSearch`:**
+Regex parsing over HTML (`<li class="b_algo"...>`) and base64-decoding `u=a1...` parameters is brittle against markup changes, anti-bot pages, and encoding edge cases. If Bing returns an error or challenge page, it throws; ensure the error message clearly distinguishes a blocked/changed HTML layout from a network timeout.
+* **System prompt phrasing & redundant declarations:**
+`"You Professional assistant. Speak short, precise, no nonsense."` has a grammar typo (`"You are a professional assistant..."`). Also, in `$functionDeclarations`, `web_search` and `get_tool_output` are conditionally added only when `Test-Path -LiteralPath (Get-AntigravityTokenPath)` is true, even though `get_tool_output` reads local `MiraToolMemory` files and works independently of Antigravity OAuth.
+* **Duplicate image-bounding logic:**
+`ConvertTo-GemmaRequestContents` and `ConvertTo-GemmaBoundedContents` perform nearly identical image-budget calculations and stubbing loops. Merging the current-turn vs. budget-cut logic into one function reduces code duplication and makes budget behavior easier to reason about.
+
+---
+
+### 3. Concrete Fixes for Key Spots
+
+1. **Normalize stray `\r` in `Read-GemLineConsole` burst paste:**
+```powershell
+if ($pk.Key -eq [ConsoleKey]::Enter -or $pk.KeyChar -eq [char]13 -or $pk.KeyChar -eq [char]10) {
+    if ($pk.KeyChar -eq [char]10 -and $b.EndsWith("`n")) { continue }
+    $b = $b -replace "`r", ""
+    if (-not $b.EndsWith("`n")) {
+        $b = $b.Insert($c, "`n")
+        ++$c
+    }
+    continue
+}
+
+```
+
+
+2. **Reset `$script:_agy*` variables at entry and `finally` in `Invoke-GemmaAntigravityStream`:**
+Initialize fresh `StringBuilder` / `List[object]` instances at the top of `Invoke-GemmaAntigravityStream` and clear/reset `$script:_agy*` in a `finally` block so failed or cancelled streams never leak state into subsequent turns.
+3. **Preserve structured model parts in `$Contents` on final responses:**
+Instead of discarding all non-text parts when building `$modelTurn`, keep structured parts (`functionCall`, `thoughtSignature`, etc.) if present, or store clean text/thought parts without stripping required protocol fields on multi-part turns.
+
