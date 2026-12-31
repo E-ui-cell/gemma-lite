@@ -1534,7 +1534,20 @@ function Get-AntigravityProject {
     $body   = @{ metadata = @{ ideType = 'ANTIGRAVITY'; platform = 'PLATFORM_UNSPECIFIED'; pluginType = 'GEMINI' } }
     $loaded = Invoke-AntigravityPost -Method 'loadCodeAssist' -Body $body -AccessToken $token
     $project = [string]$loaded.cloudaicompanionProject
-    if ([string]::IsNullOrWhiteSpace($project)) { throw 'Google loadCodeAssist did not return cloudaicompanionProject.' }
+    if ([string]::IsNullOrWhiteSpace($project)) {
+        # Surface the actual server response instead of hiding it behind a canned message.
+        $detail = ''
+        try {
+            if ($loaded -and $loaded.PSObject.Properties['error']) {
+                $detail = ' Server reported error: ' + ($loaded.error | ConvertTo-Json -Depth 10 -Compress)
+            }
+        } catch {}
+        $raw = $null
+        try { $raw = ($loaded | ConvertTo-Json -Depth 20 -Compress) } catch { $raw = [string]$loaded }
+        if ([string]::IsNullOrWhiteSpace($raw)) { $raw = '<empty response body>' }
+        if ($raw.Length -gt 2000) { $raw = $raw.Substring(0, 2000) + '...[truncated]' }
+        throw "Google loadCodeAssist did not return cloudaicompanionProject.$detail Raw server response: $raw"
+    }
     $script:AntigravityProject = $project
     return $project
 }
@@ -1559,7 +1572,13 @@ function Get-AntigravityModels {
     foreach ($key in @('models','modelInfos','availableModels','availableModelInfos')) {
         if ($catalog.PSObject.Properties[$key]) { $items = $catalog.$key; if ($null -ne $items) { break } }
     }
-    if ($null -eq $items) { throw 'Antigravity model catalogue did not contain a recognized models collection.' }
+    if ($null -eq $items) {
+        $raw = $null
+        try { $raw = ($catalog | ConvertTo-Json -Depth 20 -Compress) } catch { $raw = [string]$catalog }
+        if ([string]::IsNullOrWhiteSpace($raw)) { $raw = '<empty response body>' }
+        if ($raw.Length -gt 2000) { $raw = $raw.Substring(0, 2000) + '...[truncated]' }
+        throw "Antigravity model catalogue did not contain a recognized models collection. Raw server response: $raw"
+    }
 
     $result = New-Object System.Collections.Generic.List[object]
     if ($items -is [System.Array] -or $items -is [System.Collections.IList]) {
@@ -3457,7 +3476,7 @@ while ($true) {
     if ($trimmedInput -eq ".save") {
         $lastModelTurn = $script:SessionTranscript | Where-Object { $_.role -eq "model" } | Select-Object -Last 1
         if ($lastModelTurn) {
-            $textPart = @($lastModelTurn.parts | Where-Object { $_.text }) | Select-Object -ExpandProperty text -Last 1
+            $textPart = @($lastModelTurn.parts | Where-Object { $_.text } | ForEach-Object { [string]$_.text }) | Select-Object -Last 1
             if ($textPart) { Save-GeminiCodeBlocks -Text $textPart } else { Write-Host "`n[No text in last model reply]" -ForegroundColor Yellow }
         } else { Write-Host "`n[No model reply found]" -ForegroundColor Yellow }
         continue
